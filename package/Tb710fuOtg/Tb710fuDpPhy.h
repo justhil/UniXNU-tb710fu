@@ -231,17 +231,20 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
         printf("TB710FU DP: USB3_PHY_GDSC power-on timeout\n");
     }
 
-    /* Enable GCC AUX + COM_AUX clocks */
+    /* Enable GCC AUX + COM_AUX clocks (rcg 0x39070 defaults to BI_TCXO 19.2 MHz) */
     (void)enableCbcr(gPhy.gccUsb, 0x60u);
     (void)enableCbcr(gPhy.gccUsb, 0x64u);
 
-    /* If USB3 PHY is not already running, deassert common & phy resets and init DP COM */
+    /* Ensure DP PHY reset is released safely without disturbing live USB3 */
     if (!Usb3Phy::state.ready) {
-        wr(gPhy.gccPhy, 0x00u, 1u);
-        wr(gPhy.gccPhy, 0x08u, 1u);
+        wr(gPhy.gccPhy, 0x00u, 1u); /* GCC_USB3_PHY_PRIM_BCR */
+        wr(gPhy.gccPhy, 0x08u, 1u); /* GCC_USB3_DP_PHY_PRIM_BCR */
         IODelay(20);
         wr(gPhy.gccPhy, 0x08u, 0u);
         wr(gPhy.gccPhy, 0x00u, 0u);
+        IODelay(20);
+    } else if (rd(gPhy.gccPhy, 0x08u) & 1u) {
+        wr(gPhy.gccPhy, 0x08u, 0u); /* release GCC_USB3_DP_PHY_PRIM_BCR if left asserted */
         IODelay(20);
     }
 
@@ -275,13 +278,13 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
         wr(gPhy.qmp, kOffCom + kComSwReset, 0x00u);
     }
 
-    /* qmp_v4_dp_aux_init with TB710FU live.dtb overrides (aux-cfg0=0x20, aux-cfg3=0x2c) */
+    /* qmp_v4_dp_aux_init (matches live.dtb [offset, value] pairs: aux-cfg0=[0x20,0x00], aux-cfg3=[0x2c,0x00]) */
     wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x3du);
     wr(gPhy.qmp, kOffSerdes + kComBiasEnClkbuf, 0x17u);
-    wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg0, 0x20u);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg0, 0x00u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg1, 0x13u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg2, 0xa4u);
-    wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg3, 0x2cu);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg3, 0x00u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg4, 0x0au);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg5, 0x26u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg6, 0x0au);
@@ -363,11 +366,14 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x09u);
     wr(gPhy.qmp, kOffSerdes + kComResetsmCntrl, 0x20u);
 
+    /* Wait for link PLL and check DISP_CC_MDSS_DPTX0 clocks */
+    const uint32_t cReady = rd(gPhy.qmp, kOffSerdes + kComCReadyStatus);
+    const uint32_t cmnSt = rd(gPhy.qmp, kOffSerdes + kComCmnStatus);
     if (!pollMask(gPhy.qmp, kOffSerdes + kComCReadyStatus, 0x01u, 0x01u, 40, 500) ||
         !pollMask(gPhy.qmp, kOffSerdes + kComCmnStatus, 0x03u, 0x03u, 40, 500)) {
-        printf("TB710FU DP: PHY PLL lock timeout (c_ready=%02x cmn=%02x)\n",
-               rd(gPhy.qmp, kOffSerdes + kComCReadyStatus),
-               rd(gPhy.qmp, kOffSerdes + kComCmnStatus));
+        printf("TB710FU DP: PHY PLL lock timeout (c_ready=%02x->%02x cmn=%02x->%02x)\n",
+               cReady, rd(gPhy.qmp, kOffSerdes + kComCReadyStatus),
+               cmnSt, rd(gPhy.qmp, kOffSerdes + kComCmnStatus));
         return false;
     }
 
@@ -431,7 +437,8 @@ static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps) {
      * RBR 1620 -> /2 = 810000 kHz, HBR 2700 -> /2 = 1350000 kHz,
      * HBR2 5400 -> /4 = 1350000 kHz, HBR3 8100 -> /6 = 1350000 kHz */
     uint32_t parentKhz = (linkRateMbps == 1620u) ? 810000u : 1350000u;
-    /* Use M/N fractional divider on DISP_CC_MDSS_DPTX0_PIXEL0_CLK_SRC (parent 2 = DP0_PHY_PLL_VCO_DIV_CLK) */
+    /* Program exact M/N/2D fractional divider on DISP_CC_MDSS_DPTX0_PIXEL0_CLK_SRC
+     * (parent 2 = DP0_PHY_PLL_VCO_DIV_CLK), matching Linux clk-rcg2.c (D_REG = ~(2*d)). */
     uint32_t m = pixelKhz;
     uint32_t n = parentKhz;
     while (n > 32767u) {

@@ -438,6 +438,20 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
     (void)auxDpcdWrite(0x00102u, &patOff, 1u);
     wr(kLink + kRegStateCtrl, 0x00u);
     wr(kLink + kRegStateCtrl, 0x100u); /* PUSH_IDLE */
+    IODelay(500);
+
+    /* Wait for DP_MAINLINK_READY_FOR_VIDEO (BIT(0)) per mainline dp_ctrl.c */
+    bool mlReady = false;
+    for (unsigned i = 0; i < 400u; ++i) {
+        if (rd(kLink + kRegMainlinkReady) & 0x01u) {
+            mlReady = true;
+            break;
+        }
+        IODelay(50);
+    }
+    if (!mlReady) {
+        printf("TB710FU DP: warn mainlink not ready (0x%08x)\n", rd(kLink + kRegMainlinkReady));
+    }
 
     gDp.trainedRateMbps = linkRateMbps;
     gDp.trainedLanes = lanes;
@@ -589,6 +603,10 @@ static void runBringupLocked() {
     wr(kAhb + kRegSwReset, 1u);
     IODelay(1000);
     wr(kAhb + kRegSwReset, 0u);
+    /* Match mainline msm_dp_ctrl_phy_reset() before AUX & link bring-up */
+    wr(kAhb + kRegPhyCtrl, 0x05u); /* DP_PHY_CTRL_SW_RESET | DP_PHY_CTRL_SW_RESET_PLL */
+    IODelay(1000);
+    wr(kAhb + kRegPhyCtrl, 0x00u);
     auxResetAndEnable();
     gDp.stage = 1;
 
