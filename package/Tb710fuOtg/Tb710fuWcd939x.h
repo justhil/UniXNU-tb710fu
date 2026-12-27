@@ -183,7 +183,10 @@ static bool ensureReady() {
         gWcd.mapped = true;
     }
     const Tb710fuGeniIo io = {geniRead, geniWrite, &gWcd};
-    const int rc = tb710fu_geni_prepare(&gWcd.geni, &io, kI2cAddr, 0);
+    /* i2c@a8c000 (qup1_se3) is a classic GENI SE whose CLK_CFG / SCL_COUNTERS may be 0
+     * after cold boot (ABL/UEFI never drives WCD939x). Pass master_hub=1 so
+     * tb710fu_geni_prepare() programs standard 19.2 MHz -> 100 kHz timing when unset. */
+    const int rc = tb710fu_geni_prepare(&gWcd.geni, &io, kI2cAddr, 1);
     gWcd.proto = gWcd.geni.proto;
     if (rc != Tb710fuGeniOk) {
         gWcd.lastRc = -30 - rc;
