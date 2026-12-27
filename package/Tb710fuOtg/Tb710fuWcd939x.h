@@ -37,13 +37,18 @@ constexpr uint32_t kS3CfgRcgr    = 0x18294u;
 constexpr uint32_t kClkOffBit    = 1u << 31;
 
 /* WCD939x USBSS register offsets (page = addr >> 8, reg = addr & 0xff) */
+constexpr uint16_t kRegDpDnMisc1 = 0x020u;
 constexpr uint16_t kRegMg1Bias   = 0x025u;
+constexpr uint16_t kRegMg1Misc   = 0x027u;
 constexpr uint16_t kRegMg2Bias   = 0x029u;
+constexpr uint16_t kRegMg2Misc   = 0x030u;
 constexpr uint16_t kRegAuxpThresh = 0x080u;
 constexpr uint16_t kRegAuxpCtl   = 0x081u;
+constexpr uint16_t kRegCpldoCtl2 = 0x0a1u;
 constexpr uint16_t kRegSwEnable  = 0x403u;
 constexpr uint16_t kRegSwSelect0 = 0x404u;
 constexpr uint16_t kRegSwSelect1 = 0x405u;
+constexpr uint16_t kRegFuncEnable = 0x413u;
 constexpr uint16_t kRegEq1       = 0x415u;
 constexpr uint16_t kRegUsbSsCntl = 0x419u;
 constexpr uint16_t kRegFsmStart  = 0x433u;
@@ -71,8 +76,14 @@ constexpr uint8_t kSel0Mic       = 1u << 0;
 constexpr uint8_t kSel0AllClear  = kSel0AuxP | kSel0AuxM | kSel0DnlMask | kSel0DprMask |
                                    kSel0Sense | kSel0Mic;
 
+constexpr uint8_t kDpDnMisc1Bst  = (1u << 3) | (1u << 0);
+constexpr uint8_t kMgMiscDynBst  = 1u << 5;
+constexpr uint8_t kFuncSrcMask   = 0x03u;
+constexpr uint8_t kFuncSrcManual = 0x01u;
 constexpr uint8_t kBiasDynBst    = 1u << 3;
 constexpr uint8_t kEqEn          = 1u << 7;
+constexpr uint8_t kUsbSsStandby  = 1u << 4;
+constexpr uint8_t kUsbSsRcoEn    = 1u << 3;
 constexpr uint8_t kUsbSsModeMask = 0x07u;
 constexpr uint8_t kUsbSsModeUsb  = 0x05u;
 constexpr uint8_t kAuxpThreshMask = 0xe0u; /* GENMASK(7, 5) */
@@ -83,6 +94,7 @@ struct State {
     MmioRegion i2c;
     bool mapped;
     bool prepared;
+    bool probeDone;
     bool pageValid;
     uint8_t curPage;
     int lastRc;
@@ -91,6 +103,10 @@ struct State {
     bool auxEnabled;
     bool usbEnabled;
     bool reverse;
+    uint8_t dbgEn;
+    uint8_t dbgSel0;
+    uint8_t dbgFunc;
+    uint8_t dbgCntl;
     Tb710fuGeni geni;
 };
 
@@ -260,11 +276,37 @@ static int updateBits(uint16_t addr, uint8_t mask, uint8_t val) {
     return writeReg(addr, next);
 }
 
+static int probeInit() {
+    if (gWcd.probeDone) return 0;
+    gWcd.pageValid = false;
+    int rc = 0;
+    /* Match mainline wcd939x_usbss_probe() cold-boot sequence verbatim */
+    if ((rc = updateBits(kRegUsbSsCntl, kUsbSsStandby, 0u)) != 0 ||
+        (rc = updateBits(kRegFuncEnable, kFuncSrcMask, kFuncSrcManual)) != 0 ||
+        (rc = updateBits(kRegDpDnMisc1, kDpDnMisc1Bst, kDpDnMisc1Bst)) != 0 ||
+        (rc = updateBits(kRegMg1Misc, kMgMiscDynBst, kMgMiscDynBst)) != 0 ||
+        (rc = updateBits(kRegMg2Misc, kMgMiscDynBst, kMgMiscDynBst)) != 0 ||
+        (rc = updateBits(kRegCpldoCtl2, 0xffu, 0xffu)) != 0 ||
+        (rc = updateBits(kRegUsbSsCntl, kUsbSsRcoEn, 0u)) != 0 ||
+        (rc = updateBits(kRegUsbSsCntl, kUsbSsRcoEn, kUsbSsRcoEn)) != 0 ||
+        (rc = writeReg(kRegSwEnable, kSwEnDevice)) != 0) {
+        return rc;
+    }
+    gWcd.probeDone = true;
+    return 0;
+}
+
 static bool configure(bool reverse, bool enableDp, bool enableUsb) {
     if (!ensureReady()) return false;
     gWcd.pageValid = false; /* Always sync page selector before a switch transaction */
 
-    int rc = 0;
+    int rc = probeInit();
+    if (rc != 0) {
+        gWcd.lastRc = -40 + rc;
+        printf("TB710FU WCD939x: probe init failed rc=%d err=%x\n", rc, gWcd.lastErrStatus);
+        return false;
+    }
+
     /* Match mainline wcd939x_usbss_set(): disable all mux switches, clear selects */
     if ((rc = updateBits(kRegSwEnable, kSwEnAllMux, 0u)) != 0 ||
         (rc = updateBits(kRegSwSelect0, kSel0AllClear, 0u)) != 0 ||
@@ -288,8 +330,8 @@ static bool configure(bool reverse, bool enableDp, bool enableUsb) {
         if ((rc = updateBits(kRegEq1, kEqEn, kEqEn)) != 0 ||
             (rc = updateBits(kRegSwSelect0, kSel0DnlMask | kSel0DprMask,
                              kSel0DnlDn | kSel0DprDp)) != 0 ||
-            (rc = updateBits(kRegSwEnable, kSwEnDpr | kSwEnDnl,
-                             kSwEnDpr | kSwEnDnl)) != 0) {
+            (rc = updateBits(kRegSwEnable, kSwEnDevice | kSwEnDpr | kSwEnDnl,
+                             kSwEnDevice | kSwEnDpr | kSwEnDnl)) != 0) {
             gWcd.lastRc = rc;
             printf("TB710FU WCD939x: enable USB mux failed rc=%d err=%x\n", rc, gWcd.lastErrStatus);
             return false;
@@ -301,8 +343,8 @@ static bool configure(bool reverse, bool enableDp, bool enableUsb) {
         if ((rc = updateBits(kRegAuxpCtl, kAuxpCtlMask, 5u)) != 0 ||
             (rc = updateBits(kRegAuxpThresh, kAuxpThreshMask, kAuxpThreshMask)) != 0 ||
             (rc = updateBits(kRegSwSelect0, kSel0AuxP | kSel0AuxM, auxSel)) != 0 ||
-            (rc = updateBits(kRegSwEnable, kSwEnAuxP | kSwEnAuxM,
-                             kSwEnAuxP | kSwEnAuxM)) != 0) {
+            (rc = updateBits(kRegSwEnable, kSwEnDevice | kSwEnAuxP | kSwEnAuxM,
+                             kSwEnDevice | kSwEnAuxP | kSwEnAuxM)) != 0) {
             gWcd.lastRc = rc;
             printf("TB710FU WCD939x: enable DP AUX mux failed rc=%d err=%x\n", rc, gWcd.lastErrStatus);
             return false;
@@ -310,12 +352,17 @@ static bool configure(bool reverse, bool enableDp, bool enableUsb) {
         IODelay(50);
     }
 
+    (void)readReg(kRegSwEnable, &gWcd.dbgEn);
+    (void)readReg(kRegSwSelect0, &gWcd.dbgSel0);
+    (void)readReg(kRegFuncEnable, &gWcd.dbgFunc);
+    (void)readReg(kRegUsbSsCntl, &gWcd.dbgCntl);
     gWcd.lastRc = 0;
     gWcd.auxEnabled = enableDp;
     gWcd.usbEnabled = enableUsb;
     gWcd.reverse = reverse;
-    printf("TB710FU WCD939x: SBU switch ok (dp=%d usb=%d rev=%d)\n",
-           enableDp ? 1 : 0, enableUsb ? 1 : 0, reverse ? 1 : 0);
+    printf("TB710FU WCD939x: SBU switch ok (dp=%d usb=%d rev=%d regs=%02x/%02x/%02x/%02x)\n",
+           enableDp ? 1 : 0, enableUsb ? 1 : 0, reverse ? 1 : 0,
+           gWcd.dbgEn, gWcd.dbgSel0, gWcd.dbgFunc, gWcd.dbgCntl);
     return true;
 }
 

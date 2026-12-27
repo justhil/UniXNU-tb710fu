@@ -34,6 +34,7 @@ constexpr uint32_t kRegAuxData = 0x34u;
 constexpr uint32_t kRegAuxTransCtrl = 0x38u;
 constexpr uint32_t kRegTimeoutCount = 0x3cu;
 constexpr uint32_t kRegAuxLimits = 0x40u;
+constexpr uint32_t kRegAuxStatus = 0x44u;
 constexpr uint32_t kRegAuxPhyIntClr = 0x4cu;
 constexpr uint32_t kRegAuxPhyIntSt = 0xbcu;
 
@@ -128,6 +129,14 @@ struct State {
     uint32_t trainedLanes;
     uint8_t swingLvl;
     uint8_t preLvl;
+
+    /* Live AUX diagnostics */
+    bool flipRevProbe;
+    bool effectiveRev;
+    int lastAuxRc;
+    uint32_t lastAuxInt;
+    uint32_t lastAuxSt;
+    uint32_t lastPhyAuxSt;
 };
 
 static State gDp = {};
@@ -188,22 +197,29 @@ static int auxTransferOnce(bool native, bool isRead, uint32_t addr, uint8_t *buf
     wr(kAux + kRegAuxTransCtrl, ctrl);
 
     uint32_t st = 0u;
+    uint32_t rawInt = 0u;
     for (unsigned i = 0; i < 500u; ++i) {
-        st = rd(kAhb + kRegIntrStatus) & kIntrAuxAll;
+        rawInt = rd(kAhb + kRegIntrStatus);
+        st = rawInt & kIntrAuxAll;
         if (st) break;
         IODelay(100);
     }
+    gDp.lastAuxInt = rawInt;
+    gDp.lastAuxSt = rd(kAux + kRegAuxStatus);
+    gDp.lastPhyAuxSt = rd(kAux + kRegAuxPhyIntSt);
     wr(kAux + kRegAuxTransCtrl, ctrl & ~0x200u);
     if (st) wr(kAhb + kRegIntrStatus, st << 1);
 
-    if (!st || (st & kIntrTimeout)) return -60;
+    if (!st || (st & kIntrTimeout)) { gDp.lastAuxRc = -60; return -60; }
     if (st & (kIntrAuxErr | kIntrWrongAddr | kIntrWrongCnt)) {
         auxClearHwIrq();
+        gDp.lastAuxRc = -5;
         return -5;
     }
-    if (st & (kIntrNackDefer | kIntrI2cDefer)) return -11; /* retryable DEFER */
-    if (st & kIntrI2cNack) return -6;
-    if (!(st & kIntrAuxDone)) return -5;
+    if (st & (kIntrNackDefer | kIntrI2cDefer)) { gDp.lastAuxRc = -11; return -11; } /* retryable DEFER */
+    if (st & kIntrI2cNack) { gDp.lastAuxRc = -6; return -6; }
+    if (!(st & kIntrAuxDone)) { gDp.lastAuxRc = -5; return -5; }
+    gDp.lastAuxRc = (int)size;
 
     if (isRead) {
         wr(kAux + kRegAuxData, 0x80000001u); /* INDEX_WRITE | READ */
@@ -584,7 +600,8 @@ static void runBringupLocked() {
         gDp.mapped = true;
     }
 
-    const bool reverse = (gDp.orientation == 1u);
+    const bool reverse = (gDp.orientation == 1u) ^ gDp.flipRevProbe;
+    gDp.effectiveRev = reverse;
     /* Pin assignment C(3)/E(5) = 4 lanes DP-only; D(4)/F(6) = 2 lanes USB3+DP */
     const bool dpOnly4Lane = (gDp.muxCtrl == 2u) || (gDp.pinAssignment == 3u) || (gDp.pinAssignment == 5u);
 
@@ -689,12 +706,15 @@ static void dpWorker(void *, wait_result_t) {
 }
 
 static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[512];
+    char buf[640];
+    uint32_t phyPd = 0u, phyOv = 0u, phyMd = 0u;
     IOLockLock(gDp.lock);
+    DpPhy::readAuxDbg(&phyPd, &phyOv, &phyMd);
     snprintf(buf, sizeof(buf),
              "stage=%d err=%d hw=0x%08x alt=(cnt=%u port=%u orient=%u mux=%u svid=0x%04x pin=%u hpd=%u irq=%u) "
-             "wcd=(rc=%d err=%x aux=%d usb=%d) "
-             "phy=(aux=%d pll=%d dp4=%d) dpcd=(%02x,%02x,%02x) "
+             "wcd=(rc=%d err=%x aux=%d usb=%d regs=%02x/%02x/%02x/%02x) "
+             "phy=(aux=%d pll=%d dp4=%d) auxdbg=(rc=%d int=%x st=%x py=%x pd=%x ov=%x md=%x rev=%d) "
+             "dpcd=(%02x,%02x,%02x) "
              "edid=(ok=%d name=%s mode=%ux%u@%u pclk=%ukHz) "
              "link=(%ux%uMbps sw=%u pre=%u) bist=%d scanout=(en=%d active=%d frames=%u flips=%u errs=%u fb=%ux%u)",
              gDp.stage, gDp.lastErr, gDp.hwVersion,
@@ -702,7 +722,10 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              gDp.pinAssignment, gDp.hpdState, gDp.hpdIrq,
              Wcd939x::gWcd.lastRc, Wcd939x::gWcd.lastErrStatus,
              Wcd939x::gWcd.auxEnabled ? 1 : 0, Wcd939x::gWcd.usbEnabled ? 1 : 0,
+             Wcd939x::gWcd.dbgEn, Wcd939x::gWcd.dbgSel0, Wcd939x::gWcd.dbgFunc, Wcd939x::gWcd.dbgCntl,
              DpPhy::gPhy.auxReady ? 1 : 0, DpPhy::gPhy.pllReady ? 1 : 0, DpPhy::gPhy.dpOnly4Lane ? 1 : 0,
+             gDp.lastAuxRc, gDp.lastAuxInt, gDp.lastAuxSt, gDp.lastPhyAuxSt,
+             phyPd, phyOv, phyMd, gDp.effectiveRev ? 1 : 0,
              gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2],
              gDp.edidValid ? 1 : 0, gDp.monitorName[0] ? gDp.monitorName : "none",
              gDp.mode.hActive, gDp.mode.vActive, gDp.mode.refreshHz, gDp.mode.pclkKhz,
@@ -745,6 +768,8 @@ static int dpRetrainSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_re
     if (err || !req->newptr) return err;
     if (val != 0) {
         IOLockLock(gDp.lock);
+        if (val == 2) gDp.flipRevProbe = !gDp.flipRevProbe;
+        else if (val == 1) gDp.flipRevProbe = false;
         gDp.retrainReq = true;
         gDp.workPending = true;
         IOLockWakeup(gDp.lock, &gDp.workPending, false);

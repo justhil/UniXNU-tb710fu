@@ -458,6 +458,18 @@ static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps) {
     return enableCbcr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr);
 }
 
+static void readAuxDbg(uint32_t *pd, uint32_t *ov, uint32_t *md) {
+    if (!gPhy.mapped) {
+        if (pd) *pd = 0u;
+        if (ov) *ov = 0u;
+        if (md) *md = 0u;
+        return;
+    }
+    if (pd) *pd = rd(gPhy.qmp, kOffDpPhy + kPhyPdCtl);
+    if (ov) *ov = rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl);
+    if (md) *md = rd(gPhy.qmp, kOffCom + kComPhyModeCtrl);
+}
+
 static void powerOff() {
     if (gPhy.mapped) {
         wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x00u);
