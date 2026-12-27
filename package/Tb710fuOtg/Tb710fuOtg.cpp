@@ -6,6 +6,7 @@
 // against macOS 27.3 26C5035r) with only slots 7 (getMetaClass), 292 (defaultPowerState=3),
 // 419 (regRead64), 420 (regWrite32), and 421 (regWrite64 hi-lo quirk) overridden.
 #include "Tb710fuOtgAbi.h"
+#include "Tb710fuXhciRing0.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOInterruptController.h>
@@ -311,6 +312,35 @@ bool ensureSmmuCoherent(bool enable)
 // (override via boot-arg tb710fu-otg-usb3=0..8 or sysctl kern.tb710fu_otg_usb3).
 static int gUsb3Requested = 8;
 static struct sysctl_oid gUsb3Oid;
+static int gRing0Enabled = 1;
+static struct sysctl_oid gRing0Oid;
+
+static int ring0Control(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int value = __atomic_load_n(&gRing0Enabled, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oid, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 0 || value > 1) return EINVAL;
+    __atomic_store_n(&gRing0Enabled, value, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void registerRing0Control()
+{
+    uint32_t ring0Arg = 1;
+    if (PE_parse_boot_argn("tb710fu-xhci-ring0", &ring0Arg, sizeof(ring0Arg))) {
+        __atomic_store_n(&gRing0Enabled, ring0Arg ? 1 : 0, __ATOMIC_RELEASE);
+    }
+    gRing0Oid.oid_parent = &sysctl__kern_children;
+    gRing0Oid.oid_number = OID_AUTO;
+    gRing0Oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gRing0Oid.oid_name = "tb710fu_otg_ring0";
+    gRing0Oid.oid_handler = ring0Control;
+    gRing0Oid.oid_fmt = "I";
+    gRing0Oid.oid_descr = "Route xHCI transfer TRBs and Slot Contexts to Interrupter 0 (1 = Ring 0 HW IRQ, 0 = legacy Ring 1 polling)";
+    gRing0Oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gRing0Oid);
+}
 
 static int usb3Control(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
@@ -524,12 +554,13 @@ bool switchDwc3Role(bool host)
         }
     }
 
-    // Set PRTCAPDIR (1=Host, 2=Device) per mainline Linux dwc3 on SM8650
+    // Set PRTCAPDIR (1=Host, 2=Device) per mainline Linux dwc3 on SM8650.
+    // Set GCTL.DSBLCLKGTNG (bit 0) per stock SM8650 live.dtb snps,disable-clk-gating.
     // Set GSBUSCFG0[31:16] = 0xbbbb (cacheable AXI reqinfo for dma-coherent Host DMA).
     // Set GUCTL1.RESUME_OPMODE_HS_HOST (bit 10) per Linux dwc3 core.c (>= 1.90a):
     // without it, DWC3 corrupts HS CRC5 / termination after U3/L2 resume -> 0xe00002ed on hubs.
     if (host) {
-        *gctl = (*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12);
+        *gctl = (*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12) | 1u;
         barrier();
         gbl.va[0x100 / 4] = (gbl.va[0x100 / 4] & 0x0000ffffu) | 0xbbbb0000u; // GSBUSCFG0: coherent AXI reqinfo
         gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14); // GUCTL: HSTINAUTORETRY
@@ -544,9 +575,9 @@ bool switchDwc3Role(bool host)
             IODelay(100);
     }
 
-    printf("TB710FU OTG: dwc3 role=%s id=%08x ver=%08x gctl=%08x guctl=%08x guctl1=%08x gsts=%08x pipe=%08x u2=%08x qs=%08x/%08x/%08x\n",
+    printf("TB710FU OTG: dwc3 role=%s id=%08x ver=%08x gctl=%08x guctl=%08x guctl1=%08x gfladj=%08x gsts=%08x pipe=%08x u2=%08x qs=%08x/%08x/%08x\n",
            host ? "host" : "device", gsnpsid, gver, *gctl, gbl.va[0x12c / 4], gbl.va[0x11c / 4],
-           gbl.va[0x118 / 4], gbl.va[0x2c0 / 4], gbl.va[0x200 / 4],
+           gbl.va[0x630 / 4], gbl.va[0x118 / 4], gbl.va[0x2c0 / 4], gbl.va[0x200 / 4],
            qs[0x8 / 4], qs[0x10 / 4], qs[0x30 / 4]);
 
     const bool switched = ((*gctl >> 12) & 3u) == (host ? 1u : 2u) &&
@@ -572,6 +603,200 @@ static uint32_t gSsWriteCount = 0;
 static uint32_t gSsWrites[8] = {};
 static uint32_t gSsGuard = 0;
 static uint32_t gSsBlocked = 0;
+static uint32_t gLastDwc3Gctl = 0;
+static uint32_t gLastDwc3Guctl = 0;
+static uint32_t gLastDwc3Gfladj = 0;
+
+// Ring 0 redirect state (TransferRing / IsochronousTransferRing / CommandRing vtable cloning)
+static IOSimpleLock *gRingVtableLock = nullptr;
+static void *gTrVtable[tb710fu_otg_abi::kTrSlotCount] __attribute__((aligned(16)));
+static void *gIsoTrVtable[tb710fu_otg_abi::kIsoTrSlotCount] __attribute__((aligned(16)));
+static void *gCmdRingVtable[tb710fu_otg_abi::kCmdRingSlotCount] __attribute__((aligned(16)));
+static bool gTrVtableReady = false;
+static bool gIsoTrVtableReady = false;
+static bool gCmdRingVtableReady = false;
+static volatile uint32_t gRing0TrWrapped = 0;
+static volatile uint32_t gRing0IsoWrapped = 0;
+static volatile uint32_t gRing0CmdWrapped = 0;
+static volatile uint32_t gRing0TrbRewrites = 0;
+static volatile uint32_t gRing0SlotRewrites = 0;
+static volatile uint32_t gRing0CloneFails = 0;
+
+using CreateTransferRingFn = void *(*)(void *, void *, uint32_t);
+using CreateIsoTrRingFn = void *(*)(void *, void *);
+using CreateCommandRingFn = void *(*)(void *, void *, uint32_t, void *);
+using EnqueueRequestFn = IOReturn (*)(void *, void *);
+using CmdSetAddressFn = IOReturn (*)(void *, uint32_t, void *, void *, bool);
+
+static CreateTransferRingFn gOrigCreateTransferRing = nullptr;
+static CreateIsoTrRingFn gOrigCreateIsoTrRing = nullptr;
+static CreateCommandRingFn gOrigCreateCommandRing = nullptr;
+static EnqueueRequestFn gOrigTrEnqueueRequest = nullptr;
+static EnqueueRequestFn gOrigIsoTrEnqueueRequest = nullptr;
+static CmdSetAddressFn gOrigCmdSetAddress = nullptr;
+
+static void *resignSlotToFnPtr(void *const *origVtable, uint32_t slot, uint16_t div)
+{
+    void *src = const_cast<void *>(origVtable[slot]);
+    if (!src) return nullptr;
+    return ptrauth_auth_and_resign(
+        src,
+        ptrauth_key_function_pointer,
+        ptrauth_blend_discriminator(const_cast<void *>(static_cast<const void *>(&origVtable[slot])), div),
+        ptrauth_key_function_pointer,
+        0);
+}
+
+static bool cloneAndInstallRingVtable(void *obj, void **dstVtable, uint32_t slotCount,
+                                      const uint16_t *divs, uint32_t hookSlot, void *hookFn,
+                                      void **origFnSlot, bool &readyFlag, const char *label)
+{
+    using namespace tb710fu_otg_abi;
+    if (!obj || !gRingVtableLock || !origFnSlot) return false;
+
+    const auto state = IOSimpleLockLockDisableInterrupt(gRingVtableLock);
+    bool ok = readyFlag;
+    if (!ok) {
+        void *objVtRaw = *reinterpret_cast<void **>(obj);
+        void *const *origVtable = reinterpret_cast<void *const *>(
+            ptrauth_auth_data(objVtRaw,
+                              ptrauth_key_cxx_vtable_pointer,
+                              ptrauth_blend_discriminator(obj, kXhciVtablePtrDiv)));
+        IOService *plat = IOService::getPlatform();
+        void *platVtRaw = *reinterpret_cast<void **>(plat);
+        void **ioSvcVtable = reinterpret_cast<void **>(
+            ptrauth_auth_data(platVtRaw,
+                              ptrauth_key_cxx_vtable_pointer,
+                              ptrauth_blend_discriminator(plat, kXhciVtablePtrDiv)));
+        void *expectRelease = ptrauth_auth_function(
+            ioSvcVtable[kSlotReleaseInt],
+            ptrauth_key_function_pointer,
+            ptrauth_blend_discriminator(&ioSvcVtable[kSlotReleaseInt], divs[kSlotReleaseInt]));
+        void *gotRelease = ptrauth_auth_function(
+            const_cast<void *>(origVtable[kSlotReleaseInt]),
+            ptrauth_key_function_pointer,
+            ptrauth_blend_discriminator(const_cast<void *>(static_cast<const void *>(&origVtable[kSlotReleaseInt])),
+                                        divs[kSlotReleaseInt]));
+        if (expectRelease == gotRelease) {
+            void *origHook = resignSlotToFnPtr(origVtable, hookSlot, divs[hookSlot]);
+            if (origHook) {
+                for (uint32_t i = 0; i < slotCount; ++i) {
+                    void *src = const_cast<void *>(origVtable[i]);
+                    if (!src) {
+                        dstVtable[i] = nullptr;
+                        continue;
+                    }
+                    dstVtable[i] = ptrauth_auth_and_resign(
+                        src,
+                        ptrauth_key_function_pointer,
+                        ptrauth_blend_discriminator(const_cast<void *>(static_cast<const void *>(&origVtable[i])), divs[i]),
+                        ptrauth_key_function_pointer,
+                        ptrauth_blend_discriminator(&dstVtable[i], divs[i]));
+                }
+                *origFnSlot = origHook;
+                dstVtable[hookSlot] = ptrauth_auth_and_resign(
+                    hookFn,
+                    ptrauth_key_function_pointer,
+                    0,
+                    ptrauth_key_function_pointer,
+                    ptrauth_blend_discriminator(&dstVtable[hookSlot], divs[hookSlot]));
+                barrier();
+                readyFlag = true;
+                ok = true;
+            }
+        }
+    }
+    if (ok) {
+        void *signedVt = ptrauth_sign_unauthenticated(
+            &dstVtable[0],
+            ptrauth_key_cxx_vtable_pointer,
+            ptrauth_blend_discriminator(obj, kXhciVtablePtrDiv));
+        *reinterpret_cast<void **>(obj) = signedVt;
+    }
+    IOSimpleLockUnlockEnableInterrupt(gRingVtableLock, state);
+
+    if (!ok) {
+        if (__atomic_fetch_add(&gRing0CloneFails, 1u, __ATOMIC_RELAXED) < 4u) {
+            printf("TB710FU OTG: %s vtable self-check failed, keeping stock ring\n", label);
+        }
+    }
+    return ok;
+}
+
+static IOReturn tb710fu_tr_enqueueRequest(void *ring, void *request)
+{
+    if (__atomic_load_n(&gRing0Enabled, __ATOMIC_RELAXED)) {
+        uint32_t rewritten = 0u;
+        if (tb710fu_xhci_ring0::redirectRequestToRing0(request, &rewritten) && rewritten) {
+            __atomic_fetch_add(&gRing0TrbRewrites, rewritten, __ATOMIC_RELAXED);
+            barrier();
+        }
+    }
+    return gOrigTrEnqueueRequest(ring, request);
+}
+
+static IOReturn tb710fu_iso_tr_enqueueRequest(void *ring, void *request)
+{
+    if (__atomic_load_n(&gRing0Enabled, __ATOMIC_RELAXED)) {
+        uint32_t rewritten = 0u;
+        if (tb710fu_xhci_ring0::redirectRequestToRing0(request, &rewritten) && rewritten) {
+            __atomic_fetch_add(&gRing0TrbRewrites, rewritten, __ATOMIC_RELAXED);
+            barrier();
+        }
+    }
+    return gOrigIsoTrEnqueueRequest(ring, request);
+}
+
+static IOReturn tb710fu_cmd_setAddress(void *cmdRing, uint32_t slotId, void *slotCtx, void *ep0Ctx, bool bsr)
+{
+    if (slotCtx && __atomic_load_n(&gRing0Enabled, __ATOMIC_RELAXED)) {
+        uint32_t slotCopy[8];
+        if (tb710fu_xhci_ring0::redirectSlotContextToRing0(slotCtx, slotCopy)) {
+            __atomic_fetch_add(&gRing0SlotRewrites, 1u, __ATOMIC_RELAXED);
+        }
+        return gOrigCmdSetAddress(cmdRing, slotId, slotCopy, ep0Ctx, bsr);
+    }
+    return gOrigCmdSetAddress(cmdRing, slotId, slotCtx, ep0Ctx, bsr);
+}
+
+static void *tb710fu_xhci_createTransferRing(void *xhci, void *endpoint, uint32_t streamId)
+{
+    using namespace tb710fu_otg_abi;
+    void *ring = gOrigCreateTransferRing(xhci, endpoint, streamId);
+    if (ring && cloneAndInstallRingVtable(ring, gTrVtable, kTrSlotCount, kTrSlotDiversity,
+                                          kSlotTrEnqueueRequest, reinterpret_cast<void *>(&tb710fu_tr_enqueueRequest),
+                                          reinterpret_cast<void **>(&gOrigTrEnqueueRequest),
+                                          gTrVtableReady, "TransferRing")) {
+        __atomic_fetch_add(&gRing0TrWrapped, 1u, __ATOMIC_RELAXED);
+    }
+    return ring;
+}
+
+static void *tb710fu_xhci_createIsoTrRing(void *xhci, void *endpoint)
+{
+    using namespace tb710fu_otg_abi;
+    void *ring = gOrigCreateIsoTrRing(xhci, endpoint);
+    if (ring && cloneAndInstallRingVtable(ring, gIsoTrVtable, kIsoTrSlotCount, kIsoTrSlotDiversity,
+                                          kSlotTrEnqueueRequest, reinterpret_cast<void *>(&tb710fu_iso_tr_enqueueRequest),
+                                          reinterpret_cast<void **>(&gOrigIsoTrEnqueueRequest),
+                                          gIsoTrVtableReady, "IsoTransferRing")) {
+        __atomic_fetch_add(&gRing0IsoWrapped, 1u, __ATOMIC_RELAXED);
+    }
+    return ring;
+}
+
+static void *tb710fu_xhci_createCommandRing(void *xhci, void *interrupter, uint32_t numTrbs, void *mapper)
+{
+    using namespace tb710fu_otg_abi;
+    void *ring = gOrigCreateCommandRing(xhci, interrupter, numTrbs, mapper);
+    if (ring && cloneAndInstallRingVtable(ring, gCmdRingVtable, kCmdRingSlotCount, kCmdRingSlotDiversity,
+                                          kSlotCmdSetAddress, reinterpret_cast<void *>(&tb710fu_cmd_setAddress),
+                                          reinterpret_cast<void **>(&gOrigCmdSetAddress),
+                                          gCmdRingVtableReady, "CommandRing")) {
+        __atomic_fetch_add(&gRing0CmdWrapped, 1u, __ATOMIC_RELAXED);
+    }
+    return ring;
+}
 
 // Slot 7: getMetaClass()
 static const OSMetaClass *tb710fu_xhci_getMetaClass(const void *)
@@ -775,7 +1000,15 @@ static bool buildXhciVtable(const OSMetaClass *appleXhciMeta)
             ptrauth_blend_discriminator(&gXhciVtable[i], div));
     }
 
-    // Override slots 7, 292, 419, 420, 421
+    // Save original factory slots before installing Ring 0 redirect wrappers
+    gOrigCreateTransferRing = reinterpret_cast<CreateTransferRingFn>(
+        resignSlotToFnPtr(origVtable, kSlotCreateTransferRing, kXhciSlotDiversity[kSlotCreateTransferRing]));
+    gOrigCreateIsoTrRing = reinterpret_cast<CreateIsoTrRingFn>(
+        resignSlotToFnPtr(origVtable, kSlotCreateIsochTransferRing, kXhciSlotDiversity[kSlotCreateIsochTransferRing]));
+    gOrigCreateCommandRing = reinterpret_cast<CreateCommandRingFn>(
+        resignSlotToFnPtr(origVtable, kSlotCreateCommandRing, kXhciSlotDiversity[kSlotCreateCommandRing]));
+
+    // Override slots 7, 292, 409, 410, 412, 419, 420, 421
     auto installOverride = [](uint32_t slot, void *fn) {
         const uint16_t div = kXhciSlotDiversity[slot];
         gXhciVtable[slot] = ptrauth_auth_and_resign(
@@ -787,12 +1020,22 @@ static bool buildXhciVtable(const OSMetaClass *appleXhciMeta)
     };
     installOverride(kSlotGetMetaClass, reinterpret_cast<void *>(&tb710fu_xhci_getMetaClass));
     installOverride(kSlotDefaultPowerState, reinterpret_cast<void *>(&tb710fu_xhci_defaultPowerState));
+    if (gOrigCreateTransferRing) {
+        installOverride(kSlotCreateTransferRing, reinterpret_cast<void *>(&tb710fu_xhci_createTransferRing));
+    }
+    if (gOrigCreateIsoTrRing) {
+        installOverride(kSlotCreateIsochTransferRing, reinterpret_cast<void *>(&tb710fu_xhci_createIsoTrRing));
+    }
+    if (gOrigCreateCommandRing) {
+        installOverride(kSlotCreateCommandRing, reinterpret_cast<void *>(&tb710fu_xhci_createCommandRing));
+    }
     installOverride(kSlotRegRead64, reinterpret_cast<void *>(&tb710fu_xhci_regRead64));
     installOverride(420u, reinterpret_cast<void *>(&tb710fu_xhci_regWrite32));
     installOverride(kSlotRegWrite64, reinterpret_cast<void *>(&tb710fu_xhci_regWrite64));
 
     gXhciVtableReady = true;
-    printf("TB710FU OTG: cloned AppleUSBXHCI vtable (427 slots verified, 5 overrides installed)\n");
+    printf("TB710FU OTG: cloned AppleUSBXHCI vtable (427 slots verified, 8 overrides installed, ring0=%d)\n",
+           __atomic_load_n(&gRing0Enabled, __ATOMIC_RELAXED));
     return true;
 }
 
@@ -803,6 +1046,8 @@ static bool buildXhciVtable(const OSMetaClass *appleXhciMeta)
 // ---------------------------------------------------------------------------
 static volatile uint32_t gOtgIrqCount = 0;
 static volatile uint32_t gSecondaryKicks = 0;
+static volatile uint64_t gLastIrqNs = 0;
+static volatile uint32_t gMaxIrqGapUs = 0;
 static IOSimpleLock *gOtgIrqLock = nullptr;
 constexpr unsigned kXhciIrCount = 3;
 constexpr uint32_t kImanPendingEnabled = 3u;
@@ -868,6 +1113,21 @@ class Tb710fuUsbHostNub : public IOService {
     static void spiIsr(void *)
     {
         __atomic_fetch_add(&gOtgIrqCount, 1u, __ATOMIC_RELAXED);
+        uint64_t nowAbs = 0, nowNs = 0;
+        clock_get_uptime(&nowAbs);
+        absolutetime_to_nanoseconds(nowAbs, &nowNs);
+        const uint64_t prevNs = __atomic_exchange_n(&gLastIrqNs, nowNs, __ATOMIC_RELAXED);
+        if (prevNs && nowNs > prevNs) {
+            const uint64_t gapUs = (nowNs - prevNs) / 1000ULL;
+            // Track active-streaming gaps (< 1.8 s so idle 2.048 s MFINDEX wraps don't mask stalls)
+            if (gapUs < 1800000ULL) {
+                uint32_t curMax = __atomic_load_n(&gMaxIrqGapUs, __ATOMIC_RELAXED);
+                while (gapUs > curMax &&
+                       !__atomic_compare_exchange_n(&gMaxIrqGapUs, &curMax, static_cast<uint32_t>(gapUs),
+                                                    true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                }
+            }
+        }
         auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
         Tb710fuUsbHostNub *nub = gActive;
         if (nub && nub->gicDist && nub->softPending) {
@@ -1037,11 +1297,24 @@ public:
         return setSourceEnabled(source, false);
     }
 
-    void snapshotInterrupts(uint32_t (&delivered)[kXhciIrCount], uint32_t &enabled)
+    void snapshotInterrupts(uint32_t (&delivered)[kXhciIrCount], uint32_t &enabled,
+                            bool &spiMasked, uint32_t &mfindex,
+                            uint32_t &iman0, uint32_t &imod0,
+                            uint32_t &iman1, uint32_t &imod1)
     {
         const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
         enabled = enabledMask;
+        spiMasked = gSpiMasked;
         for (unsigned i = 0; i < kXhciIrCount; ++i) delivered[i] = sources[i].delivered;
+        if (runtime) {
+            mfindex = runtime[0];
+            iman0 = runtime[8u];
+            imod0 = runtime[9u];
+            iman1 = runtime[16u];
+            imod1 = runtime[17u];
+        } else {
+            mfindex = iman0 = imod0 = iman1 = imod1 = 0;
+        }
         IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
     }
 };
@@ -1059,7 +1332,9 @@ public:
     void publishState(int mode, int role, int stage, uint32_t ucsiStatus,
                       uint32_t usbcmd, uint32_t usbsts, uint32_t portsc1, uint32_t portsc2,
                       uint32_t devCount, uint32_t lastVidPid,
-                      const uint32_t (&irqDelivered)[kXhciIrCount], uint32_t irqEnabledMask)
+                      const uint32_t (&irqDelivered)[kXhciIrCount], uint32_t irqEnabledMask,
+                      bool spiMasked, uint32_t mfindex,
+                      uint32_t iman0, uint32_t imod0, uint32_t iman1, uint32_t imod1)
     {
         setProperty("Tb710fuOtgMode", static_cast<uint64_t>(mode), 32);
         setProperty("Tb710fuOtgRole", role == kRoleHost ? "host" :
@@ -1070,6 +1345,23 @@ public:
         setProperty("Tb710fuOtgXhciUsbsts", static_cast<uint64_t>(usbsts), 32);
         setProperty("Tb710fuOtgXhciPortsc1", static_cast<uint64_t>(portsc1), 32);
         setProperty("Tb710fuOtgXhciPortsc2", static_cast<uint64_t>(portsc2), 32);
+        setProperty("Tb710fuOtgXhciMfindex", static_cast<uint64_t>(mfindex), 32);
+        setProperty("Tb710fuOtgXhciIman0", static_cast<uint64_t>(iman0), 32);
+        setProperty("Tb710fuOtgXhciImod0", static_cast<uint64_t>(imod0), 32);
+        setProperty("Tb710fuOtgXhciIman1", static_cast<uint64_t>(iman1), 32);
+        setProperty("Tb710fuOtgXhciImod1", static_cast<uint64_t>(imod1), 32);
+        setProperty("Tb710fuOtgSpiMasked", spiMasked);
+        setProperty("Tb710fuOtgMaxIrqGapUs", static_cast<uint64_t>(__atomic_load_n(&gMaxIrqGapUs, __ATOMIC_RELAXED)), 32);
+        setProperty("Tb710fuOtgDwc3Gctl", static_cast<uint64_t>(gLastDwc3Gctl), 32);
+        setProperty("Tb710fuOtgDwc3Guctl", static_cast<uint64_t>(gLastDwc3Guctl), 32);
+        setProperty("Tb710fuOtgDwc3Gfladj", static_cast<uint64_t>(gLastDwc3Gfladj), 32);
+        setProperty("Tb710fuOtgRing0Enabled", __atomic_load_n(&gRing0Enabled, __ATOMIC_RELAXED) != 0);
+        setProperty("Tb710fuOtgRing0TrWrapped", static_cast<uint64_t>(__atomic_load_n(&gRing0TrWrapped, __ATOMIC_RELAXED)), 32);
+        setProperty("Tb710fuOtgRing0IsoWrapped", static_cast<uint64_t>(__atomic_load_n(&gRing0IsoWrapped, __ATOMIC_RELAXED)), 32);
+        setProperty("Tb710fuOtgRing0CmdWrapped", static_cast<uint64_t>(__atomic_load_n(&gRing0CmdWrapped, __ATOMIC_RELAXED)), 32);
+        setProperty("Tb710fuOtgRing0TrbRewrites", static_cast<uint64_t>(__atomic_load_n(&gRing0TrbRewrites, __ATOMIC_RELAXED)), 32);
+        setProperty("Tb710fuOtgRing0SlotRewrites", static_cast<uint64_t>(__atomic_load_n(&gRing0SlotRewrites, __ATOMIC_RELAXED)), 32);
+        setProperty("Tb710fuOtgRing0CloneFails", static_cast<uint64_t>(__atomic_load_n(&gRing0CloneFails, __ATOMIC_RELAXED)), 32);
         setProperty("Tb710fuOtgDevices", static_cast<uint64_t>(devCount), 32);
         setProperty("Tb710fuOtgUsb3PhyReady", Usb3Phy::state.ready);
         setProperty("Tb710fuOtgUsb3Reverse", Usb3Phy::state.reverse);
@@ -1134,6 +1426,8 @@ static void updateHostTelemetry()
     uint32_t usbcmd = 0, usbsts = 0, p1 = 0, p2 = 0, devCount = 0, lastVidPid = 0;
     uint32_t irqDelivered[kXhciIrCount] = {};
     uint32_t irqEnabledMask = 0;
+    bool spiMasked = false;
+    uint32_t mfindex = 0, iman0 = 0, imod0 = 0, iman1 = 0, imod1 = 0;
     if (gRoleApplied == kRoleHost && gXhciRegs.va) {
         const uint32_t capLen = gXhciRegs.va[0] & 0xffu;
         const volatile uint32_t *op = gXhciRegs.va + (capLen / 4u);
@@ -1141,7 +1435,10 @@ static void updateHostTelemetry()
         usbsts = op[1];
         p1 = op[0x400 / 4];
         p2 = op[0x410 / 4];
-        if (gHostNub) gHostNub->snapshotInterrupts(irqDelivered, irqEnabledMask);
+        if (gHostNub) {
+            gHostNub->snapshotInterrupts(irqDelivered, irqEnabledMask, spiMasked,
+                                         mfindex, iman0, imod0, iman1, imod1);
+        }
 
         OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
         OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
@@ -1161,7 +1458,8 @@ static void updateHostTelemetry()
         gStatusSvc->publishState(static_cast<int>(gOtgMode), gRoleApplied, gOtgStage,
                                  __atomic_load_n(&gLastUcsiStatus, __ATOMIC_ACQUIRE),
                                  usbcmd, usbsts, p1, p2, devCount, lastVidPid,
-                                 irqDelivered, irqEnabledMask);
+                                 irqDelivered, irqEnabledMask, spiMasked,
+                                 mfindex, iman0, imod0, iman1, imod1);
     }
 }
 
@@ -1169,11 +1467,14 @@ static void secondaryIrqWorker(void *, wait_result_t)
 {
     for (;;) {
         const bool connected = Tb710fuUsbHostNub::pollSecondary();
-        if (connected) {
-            // 1 ms cadence while a USB peripheral is attached: ~0.01% CPU, <= 1 ms mouse latency
-            // and 0 ms back-to-back chaining via setSourceEnabled() for U-disk Bulk transfers.
+        const bool ring0Active = __atomic_load_n(&gRing0Enabled, __ATOMIC_RELAXED) != 0 &&
+                                 __atomic_load_n(&gRing0TrWrapped, __ATOMIC_RELAXED) != 0;
+        if (connected && !ring0Active) {
+            // Legacy Ring 1 polling cadence when Ring 0 redirect is disabled via boot-arg/sysctl.
             IOSleep(1);
         } else {
+            // Ring 0 delivers Transfer Events directly on hardware SPI 165 with 0 polling overhead;
+            // keep a 50 ms belt-and-suspenders sweep for any unexpected Ring 1/2 event.
             IOSleep(50);
         }
     }
@@ -1358,11 +1659,15 @@ static OtgRole enterHostMode()
             if (Usb3Phy::state.linkConfigured) {
                 gbl.va[kLinkLfpsRxTim] = (gbl.va[kLinkLfpsRxTim] & ~kLfpsU3ExitMask) | kLfpsU3Exit300ns;
             }
+            gbl.va[0x110 / 4] = gctlBefore | 1u; // GCTL.DSBLCLKGTNG (snps,disable-clk-gating)
             gbl.va[0x100 / 4] = (gsbusBefore & 0x0000ffffu) | 0xbbbb0000u;
             gbl.va[0x12c / 4] = guctlBefore | (1u << 14) |
                 (Usb3Phy::state.sparseControl ? kSparseControl : 0u);
             gbl.va[0x11c / 4] = gbl.va[0x11c / 4] | (1u << 10); // GUCTL1: RESUME_OPMODE_HS_HOST (survives HCRST)
             barrier();
+            gLastDwc3Gctl = gbl.va[0x110 / 4];
+            gLastDwc3Guctl = gbl.va[0x12c / 4];
+            gLastDwc3Gfladj = gbl.va[0x630 / 4];
             if (Usb3Phy::state.sparseControl)
                 printf("TB710FU OTG: sparse post-xhci guctl=%08x\n", gbl.va[0x12c / 4]);
             volatile uint32_t *op = gXhciRegs.va + capLen / 4u;
@@ -1800,6 +2105,10 @@ extern "C" void tb710fu_otg_start(void)
     }
     gOtgMode = mode;
     gOtgStage = 1;
+    uint32_t ring0Boot = 1;
+    if (PE_parse_boot_argn("tb710fu-xhci-ring0", &ring0Boot, sizeof(ring0Boot))) {
+        __atomic_store_n(&gRing0Enabled, ring0Boot ? 1 : 0, __ATOMIC_RELEASE);
+    }
 
     // Load AppleUSBXHCI kext so its OSMetaClass is registered
     const OSReturn loadRc = OSKextLoadKextWithIdentifier(kXhciBundle);
@@ -1848,7 +2157,9 @@ extern "C" void tb710fu_otg_start(void)
     }
 
     gRoleLock = IOLockAlloc();
+    gRingVtableLock = IOSimpleLockAlloc();
     registerUsb3Control();
+    registerRing0Control();
     DpCtrl::start();
     gOtgStage = 5;
     updateHostTelemetry();

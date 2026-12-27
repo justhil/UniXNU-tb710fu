@@ -106,7 +106,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | **Audio** (`Tb710fuAudio`) | `audio=1..12` (plus optional `audio-rate`, `audio-tdm-*`, `audio-gpr-*`) | Prelinked; default off, ready for staged hardware verification. |
 | **Wi-Fi 7** (`Tb710fuWifi`) | `wifi=1..5` (optional `wifi-smmu-bank=N`) | Prelinked; default off, ready for staged hardware verification. |
 | **Bluetooth** (`Tb710fuBluetooth`) | `bt=1..3` (optional `tb710fu-bt-log`, `tb710fu-bt-speed`, `tb710fu-bt-fw`, `tb710fu-bt-bdaddr`) | Prelinked; default off, ready for staged hardware verification. |
-| **USB-C OTG / USB3** (`Tb710fuOtg`) | `tb710fu-otg=0..2` (default `1` UCSI auto role switch), `tb710fu-otg-usb3=0..8` (default `8` SuperSpeed 5 Gbps with early-U3 enumeration resume; `0` forces USB2 fallback; runtime `kern.tb710fu_otg_usb3`) | Prelinked; enabled by default. |
+| **USB-C OTG / USB3** (`Tb710fuOtg`) | `tb710fu-otg=0..2` (default `1` UCSI auto role switch), `tb710fu-otg-usb3=0..8` (default `8` SuperSpeed 5 Gbps with early-U3 enumeration resume; `0` forces USB2 fallback; runtime `kern.tb710fu_otg_usb3`), `tb710fu-xhci-ring0=0\|1` (default `1` routes all transfer TRBs & Slot Contexts to Interrupter 0 hardware IRQ; runtime `kern.tb710fu_otg_ring0`) | Prelinked; enabled by default. |
 
 ---
 
@@ -148,6 +148,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | `tb710fu-llcc-cpuss` | `u32` | `1` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Enable SM8650 LLCC CPUSS cache slice activation (SCID 1, 5120 KiB). |
 | `tb710fu-otg` | `u32` | `1` | L1.5 | no | `Tb710fuOtg` | USB-C OTG host/device role switch mode (1 = UCSI auto). |
 | `tb710fu-otg-usb3` | `u32` | `8` | L1.5 | no | `Tb710fuOtg` | USB 3.0 5 Gbps QMP PHY + xHCI mode (8 = SuperSpeed, 0 = USB2 fallback). |
+| `tb710fu-xhci-ring0` | `u32` | `1` | L1.5 | no | `Tb710fuOtg` | Redirect xHCI transfer TRBs & Slot Contexts to Interrupter 0 / Ring 0 hardware IRQ (1 = enabled, 0 = legacy Ring 1 polling). |
 | `tb710fu-perfctl` | `u32` | `1` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Enable event-driven sched_perfcontrol (CLPC-lite) fast ramp hooks. |
 | `tb710fu-touch` | `u32` | `0` | L1 | no | `Tb710fuInput` | NT36532 SPI touch + Pogo keyboard/touchpad stage (3 = full active). |
 | `tb710fu-touch-fuse` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Diagnostic touch controller fuse/self-test override. |

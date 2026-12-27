@@ -291,6 +291,15 @@ diagnostic = false
 description = "USB 3.0 5 Gbps QMP PHY + xHCI mode (8 = SuperSpeed, 0 = USB2 fallback)."
 
 [[bootarg]]
+name = "tb710fu-xhci-ring0"
+type = "u32"
+default = "1"
+driver = "Tb710fuOtg"
+layer = "L1.5"
+diagnostic = false
+description = "Redirect xHCI transfer TRBs & Slot Contexts to Interrupter 0 / Ring 0 hardware IRQ (1 = enabled, 0 = legacy Ring 1 polling)."
+
+[[bootarg]]
 name = "tb710fu-perfctl"
 type = "u32"
 default = "1"
