@@ -34,3 +34,4 @@
 0044-tb710fu-outside-memory-4g-cluster.patch
 0045-tb710fu-csops-entitlements-teamid.patch
 0046-tb710fu-edge-no-premature-ecore-spill.patch
+0047-tb710fu-pm-register-device-hierarchy.patch

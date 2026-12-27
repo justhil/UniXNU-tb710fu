@@ -37,8 +37,9 @@ struct Tb710fuBtVscShim {
     bool cmdMaskPatched;
 
     static constexpr size_t kMaxLeConns = 8u;
-    static constexpr uint64_t kPhyUpdateTimeoutNs = 2000000000ull; /* 2 s */
-    static constexpr uint64_t kDleChangeTimeoutNs = 500000000ull;  /* 500 ms */
+    static constexpr uint64_t kPhyUpdateTimeoutNs = 2000000000ull; /* 2 s for explicit 0x2032 */
+    static constexpr uint64_t kDleChangeTimeoutNs = 300000000ull;  /* 300 ms */
+    static constexpr uint64_t kAutoPhyTimeoutNs   = 400000000ull;  /* 400 ms (after DLE) */
     struct LeConnState {
         uint16_t handle;
         bool inUse;
@@ -46,8 +47,10 @@ struct Tb710fuBtVscShim {
         bool remoteSupports2m;
         uint8_t curTxPhy;
         uint8_t curRxPhy;
+        bool phyUpdateSeen;
         bool phyReqPending;
         uint64_t phyReqDeadlineNs;
+        bool dleSeen;
         bool dleReqPending;
         uint64_t dleReqDeadlineNs;
     } leConns[kMaxLeConns];
@@ -360,12 +363,28 @@ struct Tb710fuBtVscShim {
                 }
             } else if (sub == 0x04u && len >= 15u) {
                 /* LE Read Remote Features Complete: status, handle(2), features(8) */
-                const uint16_t handle = uint16_t(ev[5]) | (uint16_t(ev[6]) << 8);
+                const uint16_t handle = (uint16_t(ev[5]) | (uint16_t(ev[6]) << 8)) & 0x0fffu;
                 if (ev[4] == 0x00u) {
                     LeConnState *c = findLeConn(handle, true);
                     if (c) {
                         c->remoteFeatKnown = true;
                         c->remoteSupports2m = (ev[8] & 0x01u) != 0u;
+                        /* Bit 5 of byte 0 (0x20) = LE Data Packet Length Extension (EDL).
+                         * When remote supports EDL, macOS bluetoothd enters LE_READY_WAIT_FOR_LENGTH
+                         * immediately upon receiving 0x3e/0x04 WITHOUT issuing 0x2022, expecting an
+                         * autonomous LE Data Length Change (0x3e/0x07). Arm a 300ms watchdog so
+                         * bluetoothd never stalls 30s on WCN7850 + BLE HID peripherals. */
+                        if ((ev[7] & 0x20u) != 0u && !c->dleSeen) {
+                            c->dleReqPending = true;
+                            c->dleReqDeadlineNs = curTimeNs + kDleChangeTimeoutNs;
+                        }
+                        /* Likewise, if a 1M-only peer has not yet emitted LE_PHY_Update_Complete
+                         * (PHYReady:no), arm a 400ms 1M PHY completion fallback after DLE so
+                         * bluetoothd cannot stall in LE_READY_WAIT_FOR_PHY either. */
+                        if (!c->remoteSupports2m && !c->phyUpdateSeen && !c->phyReqPending) {
+                            c->phyReqPending = true;
+                            c->phyReqDeadlineNs = curTimeNs + kAutoPhyTimeoutNs;
+                        }
                     }
                 }
                 if (lePhyLogs < 16u) {
@@ -376,8 +395,11 @@ struct Tb710fuBtVscShim {
             } else if (sub == 0x07u && len >= 14u) {
                 /* LE Data Length Change: handle(2), maxTxOctets(2), maxTxTime(2), maxRxOctets(2), maxRxTime(2) */
                 const uint16_t handle = (uint16_t(ev[4]) | (uint16_t(ev[5]) << 8)) & 0x0fffu;
-                LeConnState *c = findLeConn(handle, false);
-                if (c) c->dleReqPending = false;
+                LeConnState *c = findLeConn(handle, true);
+                if (c) {
+                    c->dleSeen = true;
+                    c->dleReqPending = false;
+                }
                 if (lePhyLogs < 16u) {
                     ++lePhyLogs;
                     const uint16_t txOct = uint16_t(ev[6]) | (uint16_t(ev[7]) << 8);
@@ -389,9 +411,10 @@ struct Tb710fuBtVscShim {
                 }
             } else if (sub == 0x0cu && len >= 9u) {
                 /* LE PHY Update Complete: status, handle(2), tx_phy, rx_phy */
-                const uint16_t handle = uint16_t(ev[5]) | (uint16_t(ev[6]) << 8);
+                const uint16_t handle = (uint16_t(ev[5]) | (uint16_t(ev[6]) << 8)) & 0x0fffu;
                 LeConnState *c = findLeConn(handle, true);
                 if (c) {
+                    c->phyUpdateSeen = true;
                     c->phyReqPending = false;
                     if (ev[4] == 0x00u) {
                         if (ev[7] != 0u) c->curTxPhy = ev[7];
@@ -579,11 +602,12 @@ struct Tb710fuBtVscShim {
                     0x1bu, 0x00u, 0x48u, 0x01u
                 };
                 if (!enqueueRx(ev, sizeof(ev))) break;
+                c.dleSeen = true;
                 c.dleReqPending = false;
                 injected = true;
                 if (lePhyLogs < 16u) {
                     ++lePhyLogs;
-                    printf("TB710FU BT shim: synthesized LE_Data_Length_Change handle=0x%04x (27B/328us, 500ms watchdog)\n",
+                    printf("TB710FU BT shim: synthesized LE_Data_Length_Change handle=0x%04x (27B/328us, 300ms watchdog)\n",
                            c.handle);
                 }
             }
@@ -596,6 +620,7 @@ struct Tb710fuBtVscShim {
                     txPhy, rxPhy
                 };
                 if (!enqueueRx(ev, sizeof(ev))) break;
+                c.phyUpdateSeen = true;
                 c.phyReqPending = false;
                 injected = true;
                 if (lePhyLogs < 16u) {

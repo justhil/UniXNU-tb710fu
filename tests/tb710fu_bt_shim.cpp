@@ -99,14 +99,19 @@ int main() {
 
         const uint8_t phyUpd[] = {0x04, 0x3e, 0x06, 0x0c, 0x00, 0x02, 0x00, 0x02, 0x02};
         for (auto b : phyUpd) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        const uint8_t dleUpd[] = {
+            0x04, 0x3e, 0x0b, 0x07, 0x02, 0x00,
+            0xfb, 0x00, 0x48, 0x08, 0xfb, 0x00, 0x48, 0x08
+        };
+        for (auto b : dleUpd) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
         assert(!shim.tickPhyTimeouts(shim.curTimeNs + 5000000000ull));
     }
     {
-        // 4. Peer NOT supporting 2M PHY (handle 0x0003, f1=0xd0): 0x2032 strips 2M -> 1M only
-        //    for that handle; if controller never sends 0x3e/0x0c, 2s watchdog synthesizes it.
+        // 4. Peer NOT supporting 2M PHY or EDL (handle 0x0003, f0=0xcb, f1=0xd0): 0x2032 strips
+        //    2M -> 1M only for that handle; if controller never sends 0x3e/0x0c, 2s watchdog synthesizes it.
         const uint8_t remFeat1m[] = {
             0x04, 0x3e, 0x0c, 0x04, 0x00, 0x03, 0x00,
-            0xeb, 0xd0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xcb, 0xd0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
         };
         for (auto b : remFeat1m) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
 
@@ -151,16 +156,16 @@ int main() {
     }
     {
         // 7. LE_Set_Data_Length (0x2022) watchdog: synthesizes 14-byte LE Data Length Change
-        //    (27B / 328us) after 500ms at H4 frame boundary when controller never emits 0x3e/0x07.
+        //    (27B / 328us) after 300ms at H4 frame boundary when controller never emits 0x3e/0x07.
         shim.reset();
         shim.curTimeNs = 30000000000ull;
         uint8_t setDle[6] = {0x0e, 0x00, 0xfb, 0x00, 0x48, 0x08};
         shim.sanitizeStandardCmd(0x2022, setDle, sizeof(setDle));
-        assert(!shim.tickPhyTimeouts(30400000000ull)); // before 500ms
+        assert(!shim.tickPhyTimeouts(30200000000ull)); // before 300ms
         shim.rxFramer.pos = 1;
-        assert(!shim.tickPhyTimeouts(30600000000ull)); // mid-frame blocked
+        assert(!shim.tickPhyTimeouts(30400000000ull)); // mid-frame blocked
         shim.rxFramer.pos = 0;
-        assert(shim.tickPhyTimeouts(30600000000ull));
+        assert(shim.tickPhyTimeouts(30400000000ull));
         assert(shim.rxLen == 14u);
         uint8_t syn[14] = {};
         for (size_t i = 0; i < 14u; ++i) syn[i] = shim.rxBuf[(shim.rxHead + i) % sizeof(shim.rxBuf)];
@@ -202,6 +207,38 @@ int main() {
         assert(shim.rxLen == 14u);
         assert(shim.rxBuf[(shim.rxHead + 4u) % sizeof(shim.rxBuf)] == 0x06u);
         assert(!shim.tickPhyTimeouts(55000000000ull));
+    }
+    {
+        // 10. Real-world BLE HID mouse (Telink f0=0x3d EDL=1, f1=0x00 2M=0) where macOS bluetoothd
+        //     enters LE_READY_WAIT_FOR_LENGTH directly upon 0x3e/0x04 without sending 0x2022:
+        //     300ms synthesizes 14B 0x3e/0x07 DLE, 400ms synthesizes 9B 0x3e/0x0c 1M PHY.
+        //     Meanwhile 2M non-EDL keyboard (f0=0x05 f1=0x41) with real PHY event emits nothing.
+        shim.reset();
+        shim.curTimeNs = 60000000000ull;
+        const uint8_t kbdPhy[] = {0x04, 0x3e, 0x06, 0x0c, 0x00, 0x01, 0x00, 0x02, 0x02};
+        for (auto b : kbdPhy) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        const uint8_t kbdFeat[] = {
+            0x04, 0x3e, 0x0c, 0x04, 0x00, 0x01, 0x00,
+            0x05, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        for (auto b : kbdFeat) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        const uint8_t mouseFeat[] = {
+            0x04, 0x3e, 0x0c, 0x04, 0x00, 0x02, 0x00,
+            0x3d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        for (auto b : mouseFeat) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(!shim.tickPhyTimeouts(60250000000ull));
+        assert(shim.tickPhyTimeouts(60350000000ull)); // +350ms -> DLE 14B for handle 0x0002
+        assert(shim.rxLen == 14u);
+        assert(shim.rxBuf[(shim.rxHead + 3u) % sizeof(shim.rxBuf)] == 0x07u);
+        assert(shim.rxBuf[(shim.rxHead + 4u) % sizeof(shim.rxBuf)] == 0x02u);
+        shim.rxLen = 0; shim.rxHead = 0;
+        assert(shim.tickPhyTimeouts(60450000000ull)); // +450ms -> 1M PHY 9B for handle 0x0002
+        assert(shim.rxLen == 9u);
+        assert(shim.rxBuf[(shim.rxHead + 3u) % sizeof(shim.rxBuf)] == 0x0cu);
+        assert(shim.rxBuf[(shim.rxHead + 5u) % sizeof(shim.rxBuf)] == 0x02u);
+        assert(shim.rxBuf[(shim.rxHead + 7u) % sizeof(shim.rxBuf)] == 0x01u);
+        assert(!shim.tickPhyTimeouts(65000000000ull)); // nothing for keyboard 0x0001, no repeat
     }
     puts("BT shim PASS");
 }
