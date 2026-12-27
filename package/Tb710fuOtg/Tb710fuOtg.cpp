@@ -680,7 +680,7 @@ static bool cloneAndInstallRingVtable(void *obj, void **dstVtable, uint32_t slot
             ptrauth_key_function_pointer,
             ptrauth_blend_discriminator(const_cast<void *>(static_cast<const void *>(&origVtable[kSlotReleaseInt])),
                                         divs[kSlotReleaseInt]));
-        if (expectRelease == gotRelease) {
+        if (expectRelease == gotRelease && origVtable[slotCount] == nullptr) {
             Fn origHook = resignSlotAs<Fn>(origVtable, hookSlot, divs[hookSlot]);
             if (origHook) {
                 for (uint32_t i = 0; i < slotCount; ++i) {

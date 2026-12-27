@@ -17,10 +17,11 @@ constexpr uint32_t kSlotCreateCommandRing = 412u;
 constexpr uint32_t kSlotRegRead64 = 419u;
 constexpr uint32_t kSlotRegWrite64 = 421u;
 
-// Verified against macOS 27.3 (26C5035r) com.apple.driver.usb.AppleUSBXHCI.
+// Verified against macOS 27.3 (26C5035r) com.apple.driver.usb.AppleUSBXHCI
+// (all 4 vtables checked 0 mismatches and NULL-terminated at [slotCount]).
 constexpr uint32_t kTrSlotCount = 58u;
 constexpr uint32_t kIsoTrSlotCount = 59u;
-constexpr uint32_t kCmdRingSlotCount = 60u;
+constexpr uint32_t kCmdRingSlotCount = 63u;
 constexpr uint32_t kSlotTrEnqueueRequest = 43u;
 constexpr uint32_t kSlotCmdSetAddress = 46u;
 
@@ -85,5 +86,6 @@ static uint16_t kCmdRingSlotDiversity[kCmdRingSlotCount] __attribute__((section(
     0xb5b6u, 0x2429u, 0x69d8u, 0x682cu, 0x7886u, 0x1f38u, 0x3b4bu, 0xb785u, 0xe3f2u, 0x5a9bu, 0xfb88u, 0x9439u,
     0x69d2u, 0x3c13u, 0x7d04u, 0x194cu, 0x4b5du, 0x0adbu, 0x4884u, 0x7af8u, 0xe64cu, 0xc0b3u, 0x1236u, 0xc3ecu,
     0xa94eu, 0x4c57u, 0x1c3eu, 0xb57du, 0xae94u, 0x12acu, 0xc6dcu, 0xd1edu, 0xfb34u, 0xe716u, 0xfe75u, 0xd830u,
+    0x6ed7u, 0x9d68u, 0xf101u,
 };
 } // namespace tb710fu_otg_abi
