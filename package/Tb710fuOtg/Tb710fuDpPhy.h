@@ -344,6 +344,11 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     default: return false;
     }
 
+    /* Disable link clocks before reprogramming PLL on rate-downshift retries */
+    wr(gPhy.dispCc, kDispCcDptx0LinkCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkCbcr) & ~1u);
+    wr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr) & ~1u);
+    wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x00u);
+
     writeTbl(gPhy.qmp, kOffSerdes, kSerdesCommon, sizeof(kSerdesCommon) / sizeof(kSerdesCommon[0]));
     writeTbl(gPhy.qmp, kOffSerdes, rateTbl, rateLen);
     writeTbl(gPhy.qmp, kOffTxa, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
@@ -394,9 +399,10 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
         return false;
     }
 
-    /* Enable DISP_CC DPTX0 link clocks (parent 1 = DP0_PHY_PLL_LINK_CLK, src_sel = 1 << 8) */
+    /* Enable DISP_CC DPTX0 link clocks (parent 1 = DP0_PHY_PLL_LINK_CLK, src_sel = 1 << 8).
+     * Do NOT overwrite kDispCcDptx0LinkDiv (0x8188): in Linux dispcc-sm8550.c it is
+     * clk_regmap_div_ro_ops (hardware-configured read-only divider). */
     (void)updateRcgr(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr, kDispCcDptx0LinkCfgRcgr, (1u << 8) | 1u);
-    wr(gPhy.dispCc, kDispCcDptx0LinkDiv, 0u);
     (void)enableCbcr(gPhy.dispCc, kDispCcDptx0LinkCbcr);
     (void)enableCbcr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr);
 
@@ -441,17 +447,28 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     return true;
 }
 
-static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps) {
+static uint32_t gcdU32(uint32_t a, uint32_t b) {
+    while (b) {
+        const uint32_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a ? a : 1u;
+}
+
+static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps,
+                                uint32_t *outM = nullptr, uint32_t *outN = nullptr) {
     if (!gPhy.mapped || !gPhy.pllReady || !pixelKhz) return false;
     /* VCO_DIV output frequency in kHz:
      * RBR 1620 -> /2 = 810000 kHz, HBR 2700 -> /2 = 1350000 kHz,
      * HBR2 5400 -> /4 = 1350000 kHz, HBR3 8100 -> /6 = 1350000 kHz */
-    uint32_t parentKhz = (linkRateMbps == 1620u) ? 810000u : 1350000u;
-    /* Program exact M/N/2D fractional divider on DISP_CC_MDSS_DPTX0_PIXEL0_CLK_SRC
-     * (parent 2 = DP0_PHY_PLL_VCO_DIV_CLK), matching Linux clk-rcg2.c (D_REG = ~(2*d)). */
-    uint32_t m = pixelKhz;
-    uint32_t n = parentKhz;
-    while (n > 32767u) {
+    const uint32_t parentKhz = (linkRateMbps == 1620u) ? 810000u : 1350000u;
+    /* Exact GCD-reduced M/N for DISP_CC_MDSS_DPTX0_PIXEL0_CLK_SRC (matches Linux clk-rcg2.c
+     * and dp_ctrl.c:msm_dp_ctrl_config_msa() so MVID/NVID phase-locks to the pixel clock). */
+    const uint32_t g = gcdU32(pixelKhz, parentKhz);
+    uint32_t m = pixelKhz / g;
+    uint32_t n = parentKhz / g;
+    while (n > 65535u) {
         m >>= 1;
         n >>= 1;
     }
@@ -465,16 +482,21 @@ static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps) {
     if (!updateRcgr(gPhy.dispCc, kDispCcDptx0Pixel0CmdRcgr, kDispCcDptx0Pixel0CfgRcgr, cfg)) {
         return false;
     }
-    return enableCbcr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr);
+    if (!enableCbcr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr)) return false;
+    if (outM) *outM = m;
+    if (outN) *outN = n;
+    return true;
 }
 
-static void readAuxDbg(uint32_t *pd, uint32_t *ov, uint32_t *md, uint32_t *tc, uint32_t *ac) {
+static void readAuxDbg(uint32_t *pd, uint32_t *ov, uint32_t *md,
+                       uint32_t *tc, uint32_t *ac, uint32_t *ld = nullptr) {
     if (!gPhy.mapped) {
         if (pd) *pd = 0u;
         if (ov) *ov = 0u;
         if (md) *md = 0u;
         if (tc) *tc = 0u;
         if (ac) *ac = 0u;
+        if (ld) *ld = 0u;
         return;
     }
     if (pd) *pd = rd(gPhy.qmp, kOffDpPhy + kPhyPdCtl);
@@ -482,6 +504,7 @@ static void readAuxDbg(uint32_t *pd, uint32_t *ov, uint32_t *md, uint32_t *tc, u
     if (md) *md = rd(gPhy.qmp, kOffCom + kComPhyModeCtrl);
     if (tc) *tc = rd(gPhy.qmp, kOffCom + kComTypecCtrl);
     if (ac) *ac = rd(gPhy.dispCc, kDispCcDptx0AuxCbcr);
+    if (ld) *ld = rd(gPhy.dispCc, kDispCcDptx0LinkDiv);
 }
 
 static void powerOff() {
