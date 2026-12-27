@@ -95,15 +95,17 @@ inline bool redirectRequestToRing0(void *request, uint32_t *outRewritten = nullp
     return true;
 }
 
-// Copy a 32-byte xHCI Slot Context into dstWords and clear DW2[31:22]
-// (Interrupter Target -> 0). Returns true if Interrupter Target was non-zero.
-inline bool redirectSlotContextToRing0(const void *srcSlotContext, uint32_t dstWords[8])
+// Clear DW2[31:22] (Interrupter Target -> 0) in place on a live xHCI Slot Context.
+// In-place update is safe for both 32-byte and 64-byte context sizes (CSZ=0/1) and
+// preserves AppleUSBXHCICommandRing::setAddress() writeback to Slot Context DW3.
+inline bool redirectSlotContextInPlaceToRing0(void *slotContext)
 {
-    if (!srcSlotContext || !dstWords) return false;
-    memcpy(dstWords, srcSlotContext, 32u);
-    const bool changed = (dstWords[2] & kInterrupterTargetMask) != 0u;
-    dstWords[2] &= ~kInterrupterTargetMask;
-    return changed;
+    if (!slotContext) return false;
+    auto *words = static_cast<volatile uint32_t *>(slotContext);
+    const uint32_t dw2 = words[2];
+    if ((dw2 & kInterrupterTargetMask) == 0u) return false;
+    words[2] = dw2 & ~kInterrupterTargetMask;
+    return true;
 }
 
 } // namespace tb710fu_xhci_ring0

@@ -107,28 +107,26 @@ static void testValidationRejectsMalformedWithoutPartialWrite()
     assert(!redirectRequestToRing0(&req, &rewritten));
 }
 
-static void testSlotContextCopyAndClear()
+static void testSlotContextInPlaceClear()
 {
-    uint32_t src[8] = {
+    uint32_t ctx[16] = {
         0x08200000u,
         0x00010000u,
         (1u << 22) | 0x00001234u, // Interrupter Target = 1 + TT fields
         0x00000000u,
         0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
+        0x55555555u, 0x66666666u, 0x77777777u, 0x88888888u,
+        0x99999999u, 0xaaaaaaaau, 0xbbbbbbbbu, 0xccccccccu,
     };
-    uint32_t dst[8] = {};
-    assert(redirectSlotContextToRing0(src, dst));
-    // Source must remain unmodified!
-    assert(src[2] == ((1u << 22) | 0x00001234u));
-    // Copy must clear only DW2[31:22] and preserve all other fields
-    assert(dst[0] == src[0] && dst[1] == src[1] && dst[3] == src[3]);
-    assert(dst[2] == 0x00001234u);
-    assert(dst[7] == src[7]);
+    assert(redirectSlotContextInPlaceToRing0(ctx));
+    assert(ctx[0] == 0x08200000u && ctx[1] == 0x00010000u && ctx[3] == 0u);
+    assert(ctx[2] == 0x00001234u);
+    assert(ctx[15] == 0xccccccccu);
 
     // Already Target 0 -> returns false
-    uint32_t dst2[8] = {};
-    assert(!redirectSlotContextToRing0(dst, dst2));
-    assert(dst2[2] == 0x00001234u);
+    assert(!redirectSlotContextInPlaceToRing0(ctx));
+    assert(ctx[2] == 0x00001234u);
+    assert(!redirectSlotContextInPlaceToRing0(nullptr));
 }
 
 } // namespace
@@ -138,7 +136,7 @@ int main()
     testMultiTdAndLinkRewrite();
     testIsochTarget2Rewrite();
     testValidationRejectsMalformedWithoutPartialWrite();
-    testSlotContextCopyAndClear();
+    testSlotContextInPlaceClear();
     printf("tb710fu_xhci_ring0: all tests PASS\n");
     return 0;
 }

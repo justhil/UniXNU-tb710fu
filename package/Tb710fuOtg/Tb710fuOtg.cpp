@@ -635,21 +635,24 @@ static EnqueueRequestFn gOrigTrEnqueueRequest = nullptr;
 static EnqueueRequestFn gOrigIsoTrEnqueueRequest = nullptr;
 static CmdSetAddressFn gOrigCmdSetAddress = nullptr;
 
-static void *resignSlotToFnPtr(void *const *origVtable, uint32_t slot, uint16_t div)
+template <typename Fn>
+static Fn resignSlotAs(void *const *origVtable, uint32_t slot, uint16_t div)
 {
     void *src = const_cast<void *>(origVtable[slot]);
     if (!src) return nullptr;
-    return ptrauth_auth_and_resign(
+    void *entry = ptrauth_auth_and_resign(
         src,
         ptrauth_key_function_pointer,
         ptrauth_blend_discriminator(const_cast<void *>(static_cast<const void *>(&origVtable[slot])), div),
         ptrauth_key_function_pointer,
         0);
+    return reinterpret_cast<Fn>(entry);
 }
 
+template <typename Fn>
 static bool cloneAndInstallRingVtable(void *obj, void **dstVtable, uint32_t slotCount,
                                       const uint16_t *divs, uint32_t hookSlot, void *hookFn,
-                                      void **origFnSlot, bool &readyFlag, const char *label)
+                                      Fn *origFnSlot, bool &readyFlag, const char *label)
 {
     using namespace tb710fu_otg_abi;
     if (!obj || !gRingVtableLock || !origFnSlot) return false;
@@ -678,7 +681,7 @@ static bool cloneAndInstallRingVtable(void *obj, void **dstVtable, uint32_t slot
             ptrauth_blend_discriminator(const_cast<void *>(static_cast<const void *>(&origVtable[kSlotReleaseInt])),
                                         divs[kSlotReleaseInt]));
         if (expectRelease == gotRelease) {
-            void *origHook = resignSlotToFnPtr(origVtable, hookSlot, divs[hookSlot]);
+            Fn origHook = resignSlotAs<Fn>(origVtable, hookSlot, divs[hookSlot]);
             if (origHook) {
                 for (uint32_t i = 0; i < slotCount; ++i) {
                     void *src = const_cast<void *>(origVtable[i]);
@@ -750,11 +753,10 @@ static IOReturn tb710fu_iso_tr_enqueueRequest(void *ring, void *request)
 static IOReturn tb710fu_cmd_setAddress(void *cmdRing, uint32_t slotId, void *slotCtx, void *ep0Ctx, bool bsr)
 {
     if (slotCtx && __atomic_load_n(&gRing0Enabled, __ATOMIC_RELAXED)) {
-        uint32_t slotCopy[8];
-        if (tb710fu_xhci_ring0::redirectSlotContextToRing0(slotCtx, slotCopy)) {
+        if (tb710fu_xhci_ring0::redirectSlotContextInPlaceToRing0(slotCtx)) {
             __atomic_fetch_add(&gRing0SlotRewrites, 1u, __ATOMIC_RELAXED);
+            barrier();
         }
-        return gOrigCmdSetAddress(cmdRing, slotId, slotCopy, ep0Ctx, bsr);
     }
     return gOrigCmdSetAddress(cmdRing, slotId, slotCtx, ep0Ctx, bsr);
 }
@@ -763,10 +765,10 @@ static void *tb710fu_xhci_createTransferRing(void *xhci, void *endpoint, uint32_
 {
     using namespace tb710fu_otg_abi;
     void *ring = gOrigCreateTransferRing(xhci, endpoint, streamId);
-    if (ring && cloneAndInstallRingVtable(ring, gTrVtable, kTrSlotCount, kTrSlotDiversity,
-                                          kSlotTrEnqueueRequest, reinterpret_cast<void *>(&tb710fu_tr_enqueueRequest),
-                                          reinterpret_cast<void **>(&gOrigTrEnqueueRequest),
-                                          gTrVtableReady, "TransferRing")) {
+    if (ring && cloneAndInstallRingVtable<EnqueueRequestFn>(
+                    ring, gTrVtable, kTrSlotCount, kTrSlotDiversity,
+                    kSlotTrEnqueueRequest, reinterpret_cast<void *>(&tb710fu_tr_enqueueRequest),
+                    &gOrigTrEnqueueRequest, gTrVtableReady, "TransferRing")) {
         __atomic_fetch_add(&gRing0TrWrapped, 1u, __ATOMIC_RELAXED);
     }
     return ring;
@@ -776,10 +778,10 @@ static void *tb710fu_xhci_createIsoTrRing(void *xhci, void *endpoint)
 {
     using namespace tb710fu_otg_abi;
     void *ring = gOrigCreateIsoTrRing(xhci, endpoint);
-    if (ring && cloneAndInstallRingVtable(ring, gIsoTrVtable, kIsoTrSlotCount, kIsoTrSlotDiversity,
-                                          kSlotTrEnqueueRequest, reinterpret_cast<void *>(&tb710fu_iso_tr_enqueueRequest),
-                                          reinterpret_cast<void **>(&gOrigIsoTrEnqueueRequest),
-                                          gIsoTrVtableReady, "IsoTransferRing")) {
+    if (ring && cloneAndInstallRingVtable<EnqueueRequestFn>(
+                    ring, gIsoTrVtable, kIsoTrSlotCount, kIsoTrSlotDiversity,
+                    kSlotTrEnqueueRequest, reinterpret_cast<void *>(&tb710fu_iso_tr_enqueueRequest),
+                    &gOrigIsoTrEnqueueRequest, gIsoTrVtableReady, "IsoTransferRing")) {
         __atomic_fetch_add(&gRing0IsoWrapped, 1u, __ATOMIC_RELAXED);
     }
     return ring;
@@ -789,10 +791,10 @@ static void *tb710fu_xhci_createCommandRing(void *xhci, void *interrupter, uint3
 {
     using namespace tb710fu_otg_abi;
     void *ring = gOrigCreateCommandRing(xhci, interrupter, numTrbs, mapper);
-    if (ring && cloneAndInstallRingVtable(ring, gCmdRingVtable, kCmdRingSlotCount, kCmdRingSlotDiversity,
-                                          kSlotCmdSetAddress, reinterpret_cast<void *>(&tb710fu_cmd_setAddress),
-                                          reinterpret_cast<void **>(&gOrigCmdSetAddress),
-                                          gCmdRingVtableReady, "CommandRing")) {
+    if (ring && cloneAndInstallRingVtable<CmdSetAddressFn>(
+                    ring, gCmdRingVtable, kCmdRingSlotCount, kCmdRingSlotDiversity,
+                    kSlotCmdSetAddress, reinterpret_cast<void *>(&tb710fu_cmd_setAddress),
+                    &gOrigCmdSetAddress, gCmdRingVtableReady, "CommandRing")) {
         __atomic_fetch_add(&gRing0CmdWrapped, 1u, __ATOMIC_RELAXED);
     }
     return ring;
@@ -1001,12 +1003,12 @@ static bool buildXhciVtable(const OSMetaClass *appleXhciMeta)
     }
 
     // Save original factory slots before installing Ring 0 redirect wrappers
-    gOrigCreateTransferRing = reinterpret_cast<CreateTransferRingFn>(
-        resignSlotToFnPtr(origVtable, kSlotCreateTransferRing, kXhciSlotDiversity[kSlotCreateTransferRing]));
-    gOrigCreateIsoTrRing = reinterpret_cast<CreateIsoTrRingFn>(
-        resignSlotToFnPtr(origVtable, kSlotCreateIsochTransferRing, kXhciSlotDiversity[kSlotCreateIsochTransferRing]));
-    gOrigCreateCommandRing = reinterpret_cast<CreateCommandRingFn>(
-        resignSlotToFnPtr(origVtable, kSlotCreateCommandRing, kXhciSlotDiversity[kSlotCreateCommandRing]));
+    gOrigCreateTransferRing = resignSlotAs<CreateTransferRingFn>(
+        origVtable, kSlotCreateTransferRing, kXhciSlotDiversity[kSlotCreateTransferRing]);
+    gOrigCreateIsoTrRing = resignSlotAs<CreateIsoTrRingFn>(
+        origVtable, kSlotCreateIsochTransferRing, kXhciSlotDiversity[kSlotCreateIsochTransferRing]);
+    gOrigCreateCommandRing = resignSlotAs<CreateCommandRingFn>(
+        origVtable, kSlotCreateCommandRing, kXhciSlotDiversity[kSlotCreateCommandRing]);
 
     // Override slots 7, 292, 409, 410, 412, 419, 420, 421
     auto installOverride = [](uint32_t slot, void *fn) {
