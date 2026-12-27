@@ -3365,11 +3365,11 @@ extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display, uint
     return rc;
 }
 
-extern "C" bool native_legacy_parent_hotplug_notify(void *display, uint32_t state);
+extern "C" bool native_legacy_parent_hotplug_notify(void *display, uint64_t state);
 
 extern "C" void native_legacy_hotplug_notify(void *display, uint64_t state)
 {
-    /* Call the real 26C5035r IOMobileFramebufferLegacy::hotPlug_notify(uint32_t)
+    /* Call the real 26C5035r IOMobileFramebufferLegacy::hotPlug_notify(uint64_t)
      * at vtable slot 382 (0xfffffe000ac2e954) whenever the family's fCommandGate
      * at instance +0x2108 is live. That executes both set_hotPlug_state_gated()
      * (+0x2380) AND hotPlug_notify_gated() to push real-time plug/unplug events
@@ -3379,7 +3379,7 @@ extern "C" void native_legacy_hotplug_notify(void *display, uint64_t state)
     if (!display) return;
     uintptr_t gate = 0;
     memcpy(&gate, (const unsigned char *)display + kLegacyNotifyObjectOffset, sizeof(gate));
-    if (gate && native_legacy_parent_hotplug_notify(display, (uint32_t)state)) {
+    if (gate && native_legacy_parent_hotplug_notify(display, state)) {
         printf("TB710FU GopDisplay: hotplug state %llu delivered via live slot 382\n",
                (unsigned long long)state);
         return;

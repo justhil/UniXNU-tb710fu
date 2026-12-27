@@ -188,10 +188,7 @@ static inline uint32_t rd(uint32_t off) { return gDp.dp.va[off / 4u]; }
 static inline void wr(uint32_t off, uint32_t v) { gDp.dp.va[off / 4u] = v; barrier(); }
 
 static void auxClearHwIrq() {
-    (void)rd(kAux + kRegAuxPhyIntSt);
-    wr(kAux + kRegAuxPhyIntClr, 0x1fu);
-    wr(kAux + kRegAuxPhyIntClr, 0x9fu);
-    wr(kAux + kRegAuxPhyIntClr, 0x00u);
+    gDp.lastPhyAuxSt = DpPhy::clearAuxPhyIrq();
     const uint32_t st = rd(kAhb + kRegIntrStatus) & kIntrAuxAll;
     if (st) wr(kAhb + kRegIntrStatus, st << 1);
 }
@@ -244,7 +241,7 @@ static int auxTransferOnce(bool native, bool isRead, uint32_t addr, uint8_t *buf
     }
     gDp.lastAuxInt = rawInt;
     gDp.lastAuxSt = rd(kAux + kRegAuxStatus);
-    gDp.lastPhyAuxSt = rd(kAux + kRegAuxPhyIntSt);
+    gDp.lastPhyAuxSt = DpPhy::clearAuxPhyIrq();
     wr(kAux + kRegAuxTransCtrl, ctrl & ~0x200u);
     if (st) wr(kAhb + kRegIntrStatus, st << 1);
 

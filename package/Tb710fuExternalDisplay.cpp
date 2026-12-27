@@ -20,7 +20,6 @@
 #include "Tb710fuDpApi.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
-#include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -271,17 +270,7 @@ static bool convertRghaToBgra(void *dst, uint64_t dstLen, uint64_t dstStride,
     return true;
 }
 
-static void cleanPhysPages(const uint64_t *pages, unsigned count) {
-    if (!pages || !count) return;
-    __asm__ volatile("dsb sy" ::: "memory");
-    for (unsigned i = 0; i < count; ++i) {
-        const uint64_t pa = pages[i] & ~0xfffull;
-        if (pa) clean_dcache64(static_cast<addr64_t>(pa), 4096u, 1);
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
-volatile uint32_t gExtStats[12];
+static volatile uint32_t gExtStats[12];
 
 struct ExtDirectSlot {
     OSObject *surface;
@@ -297,7 +286,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(Tb710fuExternalDisplay)
 
     /* IOKit objects are zero-initialized; keep all members POD-zero-safe */
-    IOInterruptEventSource *vsyncSource;
+    IOTimerEventSource *vblankTimer;
     IOTimerEventSource *fallbackVsyncTimer;
     IOTimerEventSource *latchTimer;
     IOTimerEventSource *reannounceTimer;
@@ -352,11 +341,11 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
 
     static void extVblankIrqCallback(uint64_t absTime, uint64_t contTime, void *ctx) {
         auto *self = static_cast<Tb710fuExternalDisplay *>(ctx);
-        if (!self || __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) return;
+        if (!self || __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) || !self->vblankTimer) return;
         __atomic_store_n(&self->irqLastAbs, absTime, __ATOMIC_RELAXED);
         __atomic_store_n(&self->irqLastCont, contTime, __ATOMIC_RELAXED);
         __atomic_fetch_add(&self->irqSeq, 1u, __ATOMIC_RELEASE);
-        if (self->vsyncSource) self->vsyncSource->interruptOccurred(nullptr, self, 0);
+        self->vblankTimer->setTimeoutUS(1u);
     }
 
     static void dpHotplugStatic(bool plug, void *ctx) {
@@ -584,7 +573,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         slot.iova = iova;
         slot.used = directClock;
         slot.uncached = native_legacy_pages_uncached(pageList, count);
-        if (!slot.uncached) cleanPhysPages(pageList, count);
+        if (!slot.uncached) native_legacy_clean_direct_descriptor(memory, 0ull, memLen);
         return pick;
     }
 
@@ -1088,9 +1077,11 @@ public:
             return false;
         }
         childNubCall = thread_call_allocate(childNubWorker, this);
-        vsyncSource = IOInterruptEventSource::interruptEventSource(
-            this, [](OSObject *owner, IOInterruptEventSource *, int) {
+        vblankTimer = IOTimerEventSource::timerEventSource(
+            this, [](OSObject *owner, IOTimerEventSource *) {
                 auto *s = static_cast<Tb710fuExternalDisplay *>(owner);
+                const uint32_t seq = __atomic_load_n(&s->irqSeq, __ATOMIC_ACQUIRE);
+                if (seq == s->handledIrqSeq) return;
                 const uint64_t absT = __atomic_load_n(&s->irqLastAbs, __ATOMIC_ACQUIRE);
                 const uint64_t contT = __atomic_load_n(&s->irqLastCont, __ATOMIC_ACQUIRE);
                 s->handleVsyncOnGate(absT ? absT : mach_absolute_time(),
@@ -1117,8 +1108,8 @@ public:
                 native_legacy_hotplug_notify(s, 1u);
                 if (s->reannounceTries < 3u) s->reannounceTimer->setTimeoutMS(1500u);
             });
-        if (!vsyncSource || !fallbackVsyncTimer || !latchTimer || !reannounceTimer ||
-            loop->addEventSource(vsyncSource) != kIOReturnSuccess ||
+        if (!vblankTimer || !fallbackVsyncTimer || !latchTimer || !reannounceTimer ||
+            loop->addEventSource(vblankTimer) != kIOReturnSuccess ||
             loop->addEventSource(fallbackVsyncTimer) != kIOReturnSuccess ||
             loop->addEventSource(latchTimer) != kIOReturnSuccess ||
             loop->addEventSource(reannounceTimer) != kIOReturnSuccess) {
@@ -1140,6 +1131,7 @@ public:
         if (IOWorkLoop *loop = getWorkLoop()) {
             loop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
                 auto *s = static_cast<Tb710fuExternalDisplay *>(owner);
+                if (s->vblankTimer) s->vblankTimer->cancelTimeout();
                 if (s->fallbackVsyncTimer) s->fallbackVsyncTimer->cancelTimeout();
                 if (s->latchTimer) s->latchTimer->cancelTimeout();
                 if (s->reannounceTimer) s->reannounceTimer->cancelTimeout();
@@ -1147,7 +1139,7 @@ public:
                 s->releaseAllDirectSlotsLocked();
                 return kIOReturnSuccess;
             }, this);
-            if (vsyncSource) { loop->removeEventSource(vsyncSource); OSSafeReleaseNULL(vsyncSource); }
+            if (vblankTimer) { loop->removeEventSource(vblankTimer); OSSafeReleaseNULL(vblankTimer); }
             if (fallbackVsyncTimer) { loop->removeEventSource(fallbackVsyncTimer); OSSafeReleaseNULL(fallbackVsyncTimer); }
             if (latchTimer) { loop->removeEventSource(latchTimer); OSSafeReleaseNULL(latchTimer); }
             if (reannounceTimer) { loop->removeEventSource(reannounceTimer); OSSafeReleaseNULL(reannounceTimer); }
@@ -1407,7 +1399,9 @@ public:
         }
         const uint32_t fmt = native_legacy_surface_format(surface);
         const uint32_t planes = native_legacy_surface_planes(surface);
-        if (planes > 1u || (fmt != kFormatBGRA && fmt != kFormatBGRAWide && fmt != kFormatRGhA)) {
+        const bool isBgra = (fmt == kFormatBGRA && planes == 0u) || (fmt == kFormatBGRAWide && planes <= 1u);
+        const bool isHalf = (fmt == kFormatRGhA && planes == 0u);
+        if (!isBgra && !isHalf) {
             __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gExtStats[7], (planes > 1u) ? 4u : 5u, __ATOMIC_RELAXED);
             return false;
@@ -1417,7 +1411,9 @@ public:
         const uint64_t sh = native_legacy_surface_height(surface);
         const uint64_t stride = native_legacy_surface_stride(surface);
         const uint64_t alloc = native_legacy_surface_allocation(surface);
+        const uint64_t minRowBytes = sw * (isHalf ? 8ull : 4ull);
         if (!memory || !sw || !sh || sw > 3840ull || sh > 2160ull ||
+            stride < minRowBytes ||
             !native_legacy_surface_bounds(static_cast<uint32_t>(sw), static_cast<uint32_t>(sh),
                                           stride, alloc, memory->getLength())) {
             __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
@@ -1432,14 +1428,20 @@ public:
         native_legacy_parent_create_default_surface(this);
     }
 
-    bool getRefreshAttributes(uint64_t *out, bool flag) override {
+    bool getRefreshAttributes(uint64_t *out, bool fixed) override {
         if (!out) return false;
-        const bool ok = native_legacy_parent_refresh_attributes(this, out, flag);
-        const uint64_t rateFixed = static_cast<uint64_t>(vsyncHz ? vsyncHz : 60u) << 16;
-        out[0] = rateFixed;
-        out[1] = rateFixed;
-        out[2] = rateFixed;
-        return ok || true;
+        if (!native_legacy_parent_refresh_attributes(this, out, fixed)) return false;
+        const uint32_t hz = vsyncHz ? vsyncHz : 60u;
+        const uint64_t interval = (1ull << 32) / hz;
+        uint64_t machTime = 0ull;
+        nanoseconds_to_absolutetime((interval * 1000000000ull) >> 32, &machTime);
+        out[0] = interval;
+        out[1] = machTime;
+        if (fixed) {
+            out[2] = interval;
+            out[3] = machTime;
+        }
+        return true;
     }
 
     IOReturn setFrameInfoNotificationState(void *, bool) override { return kIOReturnSuccess; }

@@ -383,14 +383,14 @@ extern "C" void native_legacy_parent_create_default_surface(void *display)
     legacyEntry<Fn>(420)(display);
 }
 
-extern "C" bool native_legacy_parent_hotplug_notify(void *display, uint32_t state)
+extern "C" bool native_legacy_parent_hotplug_notify(void *display, uint64_t state)
 {
     if (!display || !gLegacyVtable) {
         return false;
     }
-    /* Slot 382 in 26C5035r is IOMobileFramebufferLegacy::hotPlug_notify(unsigned int)
+    /* Slot 382 in 26C5035r is __ZN25IOMobileFramebufferLegacy14hotPlug_notifyEy
      * (fixture VA 0xfffffe000ac2e954, div 0x786c). */
-    typedef void (*Fn)(void *, uint32_t);
+    typedef void (*Fn)(void *, uint64_t);
     legacyEntry<Fn>(382)(display, state);
     return true;
 }

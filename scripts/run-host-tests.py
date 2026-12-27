@@ -73,6 +73,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
     ),
     (
+        "tb710fu_dp_ext",
+        "c++",
+        ["tests/tb710fu_dp_ext.cpp"],
+        ["package", "package/Tb710fuOtg"],
+        ["-std=c++17", "-idirafter", "tests/stubs"],
+    ),
+    (
         "tb710fu_opd_touch",
         "c++",
         ["tests/tb710fu_opd_touch.cpp"],

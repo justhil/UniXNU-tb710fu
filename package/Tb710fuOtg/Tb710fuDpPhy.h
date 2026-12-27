@@ -50,10 +50,12 @@ constexpr uint32_t kPhyAuxCfg7 = 0x03cu;
 constexpr uint32_t kPhyAuxCfg8 = 0x040u;
 constexpr uint32_t kPhyAuxCfg9 = 0x044u;
 constexpr uint32_t kPhyAuxIntMask = 0x054u;
+constexpr uint32_t kPhyAuxIntClr  = 0x058u; /* QMP v6 dp_catalog_aux_clear_hw_int_v420 */
 constexpr uint32_t kPhyVcoDiv = 0x070u;
 constexpr uint32_t kPhyTx0Tx1LaneCtl = 0x078u;
 constexpr uint32_t kPhyTx2Tx3LaneCtl = 0x09cu;
 constexpr uint32_t kPhySpare0 = 0x0c8u; /* dp_catalog_ctrl_phy_lane_cfg_v420 */
+constexpr uint32_t kPhyAuxIntStat = 0x0e0u; /* QMP v6 dp_catalog_aux_clear_hw_int_v420 */
 constexpr uint32_t kPhyStatus = 0x0e4u;
 
 /* QSERDES V6 COM (relative to kOffSerdes) */
@@ -532,6 +534,15 @@ static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps,
     if (outM) *outM = (uint32_t)m;
     if (outN) *outN = (uint32_t)n;
     return true;
+}
+
+static uint32_t clearAuxPhyIrq() {
+    if (!gPhy.mapped) return 0u;
+    const uint32_t st = rd(gPhy.qmp, kOffDpPhy + kPhyAuxIntStat);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntClr, 0x1fu);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntClr, 0x9fu);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntClr, 0x00u);
+    return st;
 }
 
 static void disableLinkClocks() {

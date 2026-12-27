@@ -52,10 +52,20 @@ constexpr uint32_t kSsppSrcYstride1  = 0x028u;
 constexpr uint32_t kSsppSrcFormat    = 0x030u;
 constexpr uint32_t kSsppUnpackPat    = 0x034u;
 constexpr uint32_t kSsppSrcOpMode    = 0x038u;
-constexpr uint32_t kSsppUbwcCtrl     = 0x044u;
+constexpr uint32_t kSsppConstColor   = 0x044u; /* SRC_CONSTANT_COLOR on SM8650 DPU 10.0 */
 constexpr uint32_t kSsppFetchCfg     = 0x048u;
+constexpr uint32_t kSsppDangerLut    = 0x060u;
+constexpr uint32_t kSsppSafeLut      = 0x064u;
+constexpr uint32_t kSsppQosCtrl      = 0x06cu;
+constexpr uint32_t kSsppCreqLut0     = 0x074u;
+constexpr uint32_t kSsppCreqLut1     = 0x078u;
+constexpr uint32_t kSsppExclRecCtrl  = 0x0b4u;
+constexpr uint32_t kSsppCdpCntl      = 0x134u;
 constexpr uint32_t kSsppErrStatus    = 0x138u;
-constexpr uint32_t kSsppConstColor   = 0x13cu;
+constexpr uint32_t kSsppUbwcErr      = 0x170u;
+constexpr uint32_t kSsppFp16Csc      = 0x200u;
+constexpr uint32_t kSsppClkCtrl      = 0x330u;
+constexpr uint32_t kSsppUcscCtrl     = 0x700u;
 
 /* Layer Mixer registers */
 constexpr uint32_t kLmOpMode         = 0x000u;
@@ -150,6 +160,13 @@ struct State {
     uint32_t unpackPat;
     uint32_t opModeBase;
     uint32_t fetchCfg;
+    uint32_t dangerLut;
+    uint32_t safeLut;
+    uint32_t qosCtrl;
+    uint32_t creqLut0;
+    uint32_t creqLut1;
+    uint32_t cdpCntl;
+    uint32_t clkCtrl;
     uint32_t dmaErrs;
     uint32_t ownerGuardMask; /* bit0=ctl4, bit1=lm4/5, bit2=dma4/5, bit3=pp4/5 */
     uint32_t panelCtlMask;   /* bitmask of CTL_0..5 with active INTF_1/2 */
@@ -231,9 +248,19 @@ static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t 
     wr(sspp + kSsppSrcYstride1, 0u);
     wr(sspp + kSsppSrcFormat, gScanout.srcFmt);
     wr(sspp + kSsppUnpackPat, gScanout.unpackPat);
-    wr(sspp + kSsppUbwcCtrl, 0u);
-    wr(sspp + kSsppFetchCfg, gScanout.fetchCfg);
     wr(sspp + kSsppConstColor, 0u);
+    wr(sspp + kSsppFetchCfg, gScanout.fetchCfg);
+    wr(sspp + kSsppDangerLut, gScanout.dangerLut);
+    wr(sspp + kSsppSafeLut, gScanout.safeLut);
+    wr(sspp + kSsppQosCtrl, gScanout.qosCtrl);
+    wr(sspp + kSsppCreqLut0, gScanout.creqLut0);
+    wr(sspp + kSsppCreqLut1, gScanout.creqLut1);
+    wr(sspp + kSsppExclRecCtrl, 0u);
+    wr(sspp + kSsppCdpCntl, gScanout.cdpCntl);
+    wr(sspp + kSsppUbwcErr, 0u);
+    wr(sspp + kSsppFp16Csc, 0u);
+    wr(sspp + kSsppUcscCtrl, 0u);
+    wr(sspp + kSsppClkCtrl, gScanout.clkCtrl);
     const uint32_t op = solidBlack ? (gScanout.opModeBase | (1u << 22)) : gScanout.opModeBase;
     wr(sspp + kSsppSrcOpMode, op);
 }
@@ -295,27 +322,29 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
         return false;
     }
 
-    /* Inherit verified BGRA8888 linear format & channel unpack order from internal pipe */
-    uint32_t srcFmt = rd(kSsppVig0 + kSsppSrcFormat) & ~(3u << 30);
-    uint32_t unpackPat = rd(kSsppVig0 + kSsppUnpackPat);
-    uint32_t opModeBase = (rd(kSsppVig0 + kSsppSrcOpMode) & ~((1u << 22) | 1u)) | (1u << 31);
-    uint32_t fetchCfg = rd(kSsppVig0 + kSsppFetchCfg) & ~(3u << 18);
-    if (srcFmt == 0u) {
-        srcFmt = rd(kSsppDma0 + kSsppSrcFormat) & ~(3u << 30);
-        unpackPat = rd(kSsppDma0 + kSsppUnpackPat);
-        opModeBase = (rd(kSsppDma0 + kSsppSrcOpMode) & ~((1u << 22) | 1u)) | (1u << 31);
-        fetchCfg = rd(kSsppDma0 + kSsppFetchCfg) & ~(3u << 18);
-    }
+    /* Inherit verified BGRA8888 linear format, unpack pattern, and ABL-tuned SM8650 QoS/LUT/CDP/CLK from VIG0 */
+    const uint32_t tmpl = (rd(kSsppVig0 + kSsppSrcFormat) != 0u) ? kSsppVig0 : kSsppDma0;
+    uint32_t srcFmt = rd(tmpl + kSsppSrcFormat) & ~(3u << 30);
+    uint32_t unpackPat = rd(tmpl + kSsppUnpackPat);
+    uint32_t opModeBase = (rd(tmpl + kSsppSrcOpMode) & ~((1u << 22) | 1u)) | (1u << 31);
+    uint32_t fetchCfg = rd(tmpl + kSsppFetchCfg) & ~(3u << 18);
     if (srcFmt == 0u) {
         srcFmt = 0x000237ffu;
         unpackPat = 0x03020001u;
         opModeBase = 0x80000000u;
         fetchCfg = 0x87u;
     }
-    gScanout.srcFmt = srcFmt;
-    gScanout.unpackPat = unpackPat;
+    gScanout.srcFmt     = srcFmt;
+    gScanout.unpackPat  = unpackPat;
     gScanout.opModeBase = opModeBase;
-    gScanout.fetchCfg = fetchCfg;
+    gScanout.fetchCfg   = fetchCfg;
+    gScanout.dangerLut  = rd(kSsppVig0 + kSsppDangerLut);
+    gScanout.safeLut    = rd(kSsppVig0 + kSsppSafeLut);
+    gScanout.qosCtrl    = rd(kSsppVig0 + kSsppQosCtrl);
+    gScanout.creqLut0   = rd(kSsppVig0 + kSsppCreqLut0);
+    gScanout.creqLut1   = rd(kSsppVig0 + kSsppCreqLut1);
+    gScanout.cdpCntl    = rd(kSsppVig0 + kSsppCdpCntl);
+    gScanout.clkCtrl    = rd(kSsppVig0 + kSsppClkCtrl);
 
     const uint32_t effStride = stride ? stride : ((w * 4u + 63u) & ~63u);
     const bool useBlack = solidBlack || (iova == 0u);
