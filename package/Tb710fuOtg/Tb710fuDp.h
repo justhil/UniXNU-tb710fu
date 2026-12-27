@@ -496,12 +496,13 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
     memset(gDp.lastTrainSt, 0, sizeof(gDp.lastTrainSt));
     gDp.lastMlReady = 0u;
 
-    /* Clear stale SEND_VIDEO/PUSH_IDLE before reprogramming PHY/mainlink across retries */
-    wr(kLink + kRegStateCtrl, 0u);
+    /* Never write kLink registers before DpPhy::configureLink() enables DPTX0_LINK_CLK;
+     * on SM8650 writing 0xaf55004 while DPTX0_LINK_CLK is gated faults the MDSS NoC. */
     if (!DpPhy::configureLink(linkRateMbps, lanes, reverse)) {
         gDp.lastErr = -101;
         return false;
     }
+    wr(kLink + kRegStateCtrl, 0u);
 
     /* Mainline msm_dp_ctrl_mainlink_enable(): RMW clear, reset pulse, enable | FB_BOUNDARY_SEL */
     uint32_t mlCtrl = rd(kLink + kRegMainlinkCtrl);
