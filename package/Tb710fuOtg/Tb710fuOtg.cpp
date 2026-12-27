@@ -472,7 +472,9 @@ bool switchDwc3Role(bool host)
         // Clear UX_EXIT_PX (bit 27) and SUSPHY (bit 17) before PHY init per Linux dwc3_ss_phy_setup.
         gbl.va[0x2c0 / 4] = gbl.va[0x2c0 / 4] & ~((1u << 27) | (1u << 17));
         barrier();
-        (void)Usb3Phy::start(qs, usb3Mode == 2, usb3Mode == 5);
+        /* Latch USB3+DP combo mode in QMP DP_COM during COM_SW_RESET on default mode 8 too,
+         * so later DP Alt-Mode bring-up on a USB3+HDMI dock does not need to hot-flip PHY_MODE_CTRL. */
+        (void)Usb3Phy::start(qs, usb3Mode == 2, usb3Mode == 5 || usb3Mode == 8);
     }
     if (!host && Usb3Phy::state.suspendAfterStart) {
         // Undo the host setting while PIPE is still selected, before CDC clock recovery.

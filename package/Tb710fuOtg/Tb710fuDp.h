@@ -25,6 +25,7 @@ constexpr uint32_t kRegHwVersion = 0x00u;
 constexpr uint32_t kRegSwReset = 0x10u;
 constexpr uint32_t kRegPhyCtrl = 0x14u;
 constexpr uint32_t kRegClkCtrl = 0x18u;
+constexpr uint32_t kRegClkActive = 0x1cu;
 constexpr uint32_t kRegIntrStatus = 0x20u;
 constexpr uint32_t kRegIntrStatus2 = 0x24u;
 
@@ -605,25 +606,39 @@ static void runBringupLocked() {
     /* Pin assignment C(3)/E(5) = 4 lanes DP-only; D(4)/F(6) = 2 lanes USB3+DP */
     const bool dpOnly4Lane = (gDp.muxCtrl == 2u) || (gDp.pinAssignment == 3u) || (gDp.pinAssignment == 5u);
 
+    /* Mainline bring-up order (dp_display.c + dp_ctrl.c):
+     * 1) Enable DISP_CC AHB + DPTX0 AUX core clocks so DP0 AHB/AUX registers are live.
+     * 2) Route Type-C SBU1/SBU2 to DP AUX on WCD939x.
+     * 3) Reset DP0 controller (SW_RESET) AND pulse DP_PHY_CTRL reset (0x05 -> 0x00)
+     *    BEFORE programming QMP DP PHY; pulsing DP_PHY_CTRL after initAux() wipes
+     *    DP_PHY_PD_CTL back to its powered-down reset default (0x78).
+     * 4) Initialize QMP DP PHY (PD_CTL=0x67, BIAS=0x17, AUX_CFG0..9).
+     * 5) Reset & enable AUX controller. */
+    if (!DpPhy::enableCoreClocks()) {
+        gDp.stage = -2;
+        gDp.lastErr = -19;
+        return;
+    }
+
     /* Route Type-C SBU1/SBU2 to DP AUXP/AUXM on the WCD939x USBSS switch (i2c@a8c000 @ 0x0e). */
     if (!Wcd939x::configure(reverse, true, !dpOnly4Lane)) {
         printf("TB710FU DP: WCD939x SBU switch failed rc=%d err=%x (continuing to probe AUX)\n",
                Wcd939x::gWcd.lastRc, Wcd939x::gWcd.lastErrStatus);
     }
 
+    wr(kAhb + kRegSwReset, 1u);
+    IODelay(1000);
+    wr(kAhb + kRegSwReset, 0u);
+    gDp.hwVersion = rd(kAhb + kRegHwVersion);
+    wr(kAhb + kRegPhyCtrl, 0x05u); /* DP_PHY_CTRL_SW_RESET | DP_PHY_CTRL_SW_RESET_PLL */
+    IODelay(1000);
+    wr(kAhb + kRegPhyCtrl, 0x00u);
+
     if (!DpPhy::initAux(reverse, dpOnly4Lane)) {
         gDp.stage = -2;
         gDp.lastErr = -19;
         return;
     }
-    gDp.hwVersion = rd(kAhb + kRegHwVersion);
-    wr(kAhb + kRegSwReset, 1u);
-    IODelay(1000);
-    wr(kAhb + kRegSwReset, 0u);
-    /* Match mainline msm_dp_ctrl_phy_reset() before AUX & link bring-up */
-    wr(kAhb + kRegPhyCtrl, 0x05u); /* DP_PHY_CTRL_SW_RESET | DP_PHY_CTRL_SW_RESET_PLL */
-    IODelay(1000);
-    wr(kAhb + kRegPhyCtrl, 0x00u);
     auxResetAndEnable();
     gDp.stage = 1;
 
@@ -706,14 +721,15 @@ static void dpWorker(void *, wait_result_t) {
 }
 
 static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[640];
-    uint32_t phyPd = 0u, phyOv = 0u, phyMd = 0u;
+    char buf[704];
+    uint32_t phyPd = 0u, phyOv = 0u, phyMd = 0u, phyTc = 0u, auxCbcr = 0u, clkAct = 0u;
     IOLockLock(gDp.lock);
-    DpPhy::readAuxDbg(&phyPd, &phyOv, &phyMd);
+    DpPhy::readAuxDbg(&phyPd, &phyOv, &phyMd, &phyTc, &auxCbcr);
+    if (gDp.mapped) clkAct = rd(kAhb + kRegClkActive);
     snprintf(buf, sizeof(buf),
              "stage=%d err=%d hw=0x%08x alt=(cnt=%u port=%u orient=%u mux=%u svid=0x%04x pin=%u hpd=%u irq=%u) "
              "wcd=(rc=%d err=%x aux=%d usb=%d regs=%02x/%02x/%02x/%02x) "
-             "phy=(aux=%d pll=%d dp4=%d) auxdbg=(rc=%d int=%x st=%x py=%x pd=%x ov=%x md=%x rev=%d) "
+             "phy=(aux=%d pll=%d dp4=%d) auxdbg=(rc=%d int=%x st=%x py=%x pd=%x ov=%x md=%x tc=%x ac=%x ca=%x rev=%d) "
              "dpcd=(%02x,%02x,%02x) "
              "edid=(ok=%d name=%s mode=%ux%u@%u pclk=%ukHz) "
              "link=(%ux%uMbps sw=%u pre=%u) bist=%d scanout=(en=%d active=%d frames=%u flips=%u errs=%u fb=%ux%u)",
@@ -725,7 +741,7 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              Wcd939x::gWcd.dbgEn, Wcd939x::gWcd.dbgSel0, Wcd939x::gWcd.dbgFunc, Wcd939x::gWcd.dbgCntl,
              DpPhy::gPhy.auxReady ? 1 : 0, DpPhy::gPhy.pllReady ? 1 : 0, DpPhy::gPhy.dpOnly4Lane ? 1 : 0,
              gDp.lastAuxRc, gDp.lastAuxInt, gDp.lastAuxSt, gDp.lastPhyAuxSt,
-             phyPd, phyOv, phyMd, gDp.effectiveRev ? 1 : 0,
+             phyPd, phyOv, phyMd, phyTc, auxCbcr, clkAct, gDp.effectiveRev ? 1 : 0,
              gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2],
              gDp.edidValid ? 1 : 0, gDp.monitorName[0] ? gDp.monitorName : "none",
              gDp.mode.hActive, gDp.mode.vActive, gDp.mode.refreshHz, gDp.mode.pclkKhz,

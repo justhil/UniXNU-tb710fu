@@ -214,6 +214,14 @@ static bool ensureMapped() {
     return true;
 }
 
+static bool enableCoreClocks() {
+    if (!ensureMapped()) return false;
+    (void)enableCbcr(gPhy.dispCc, kDispCcAhbCbcr);
+    (void)updateRcgr(gPhy.dispCc, kDispCcDptx0AuxCmdRcgr, kDispCcDptx0AuxCfgRcgr, 0x00000001u);
+    (void)enableCbcr(gPhy.dispCc, kDispCcDptx0AuxCbcr);
+    return true;
+}
+
 static bool initAux(bool reverse, bool dpOnly4Lane) {
     if (!ensureMapped()) return false;
     if (!gPhy.rail) {
@@ -278,8 +286,9 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
         wr(gPhy.qmp, kOffCom + kComSwReset, 0x00u);
     }
 
-    /* qmp_v4_dp_aux_init (matches live.dtb [offset, value] pairs: aux-cfg0=[0x20,0x00], aux-cfg3=[0x2c,0x00]) */
-    wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x3du);
+    /* qmp_v4_dp_aux_init (matches phy-qcom-qmp-dp-phy.h + live.dtb [offset, value] pairs):
+     * PD_CTL bits: PWRDN(0x01) | PSR_PWRDN(0x02) | AUX_PWRDN(0x04) | PLL_PWRDN(0x20) | DP_CLAMP_EN(0x40) = 0x67 */
+    wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x67u);
     wr(gPhy.qmp, kOffSerdes + kComBiasEnClkbuf, 0x17u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg0, 0x00u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg1, 0x13u);
@@ -346,11 +355,12 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     wr(gPhy.qmp, kOffTxa + kTxEmpPost1Lvl, 0x20u);
     wr(gPhy.qmp, kOffTxb + kTxEmpPost1Lvl, 0x20u);
 
-    /* qmp_v456_configure_dp_phy */
+    /* qmp_v456_configure_dp_phy + qmp_combo_configure_dp_mode (phy-qcom-qmp-dp-phy.h):
+     * PWRDN(0x01) | AUX(0x04) | PLL(0x20) | CLAMP(0x40) = 0x65; LANE_0_1=0x08, LANE_2_3=0x10 */
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg1, 0x0fu);
-    uint32_t pdCtl = 0x3du; /* PWRDN | AUX | PLL | CLAMP */
-    if (lanes == 4u || reverse) pdCtl |= 0x02u; /* LANE_0_1 */
-    if (lanes == 4u || !reverse) pdCtl |= 0x04u; /* LANE_2_3 */
+    uint32_t pdCtl = 0x01u | 0x04u | 0x20u | 0x40u;
+    if (lanes == 4u || reverse) pdCtl |= 0x08u; /* DP_PHY_PD_CTL_LANE_0_1_PWRDN */
+    if (lanes == 4u || !reverse) pdCtl |= 0x10u; /* DP_PHY_PD_CTL_LANE_2_3_PWRDN */
     wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, pdCtl);
     wr(gPhy.qmp, kOffDpPhy + kPhyMode, reverse ? 0x4cu : 0x5cu);
 
@@ -458,16 +468,20 @@ static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps) {
     return enableCbcr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr);
 }
 
-static void readAuxDbg(uint32_t *pd, uint32_t *ov, uint32_t *md) {
+static void readAuxDbg(uint32_t *pd, uint32_t *ov, uint32_t *md, uint32_t *tc, uint32_t *ac) {
     if (!gPhy.mapped) {
         if (pd) *pd = 0u;
         if (ov) *ov = 0u;
         if (md) *md = 0u;
+        if (tc) *tc = 0u;
+        if (ac) *ac = 0u;
         return;
     }
     if (pd) *pd = rd(gPhy.qmp, kOffDpPhy + kPhyPdCtl);
     if (ov) *ov = rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl);
     if (md) *md = rd(gPhy.qmp, kOffCom + kComPhyModeCtrl);
+    if (tc) *tc = rd(gPhy.qmp, kOffCom + kComTypecCtrl);
+    if (ac) *ac = rd(gPhy.dispCc, kDispCcDptx0AuxCbcr);
 }
 
 static void powerOff() {
