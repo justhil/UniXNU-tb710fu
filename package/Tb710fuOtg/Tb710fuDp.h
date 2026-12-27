@@ -62,11 +62,17 @@ constexpr uint32_t kRegTimingEngineEn = 0x10u;
 constexpr uint32_t kRegIntfConfig = 0x14u;
 constexpr uint32_t kRegIntfHsyncCtl = 0x18u;
 constexpr uint32_t kRegIntfVsyncPerF0 = 0x1cu;
+constexpr uint32_t kRegIntfVsyncPerF1 = 0x20u;
 constexpr uint32_t kRegIntfVsyncPwF0 = 0x24u;
+constexpr uint32_t kRegIntfVsyncPwF1 = 0x28u;
 constexpr uint32_t kRegIntfDispVStartF0 = 0x2cu;
+constexpr uint32_t kRegIntfDispVStartF1 = 0x30u;
 constexpr uint32_t kRegIntfDispVEndF0 = 0x34u;
+constexpr uint32_t kRegIntfDispVEndF1 = 0x38u;
 constexpr uint32_t kRegIntfActVStartF0 = 0x3cu;
+constexpr uint32_t kRegIntfActVStartF1 = 0x40u;
 constexpr uint32_t kRegIntfActVEndF0 = 0x44u;
+constexpr uint32_t kRegIntfActVEndF1 = 0x48u;
 constexpr uint32_t kRegIntfDispHctl = 0x4cu;
 constexpr uint32_t kRegIntfActHctl = 0x50u;
 constexpr uint32_t kRegIntfPolCtl = 0x58u;
@@ -108,6 +114,7 @@ struct State {
     bool bistActive;
     bool scanoutWanted;
     bool scanoutActive;
+    int forceMode; /* 0=auto EDID, 1=1920x1080@60, 2=1280x720@60 */
 
     /* AltMode state from PMIC GLINK */
     uint8_t port;
@@ -153,6 +160,8 @@ static struct sysctl_oid gDpStatusOid;
 static struct sysctl_oid gDpBistOid;
 static struct sysctl_oid gDpRetrainOid;
 static struct sysctl_oid gDpScanoutOid;
+static struct sysctl_oid gDpModeOid;
+static struct sysctl_oid gDpDiagOid;
 
 static inline uint32_t rd(uint32_t off) { return gDp.dp.va[off / 4u]; }
 static inline void wr(uint32_t off, uint32_t v) { gDp.dp.va[off / 4u] = v; barrier(); }
@@ -628,34 +637,52 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
         return false;
     }
 
-    /* End training: clear training pattern on sink, transition HW to PUSH_IDLE */
+    /* End training per mainline dp_ctrl.c: clear DPCD 0x102, wait EQ delay,
+     * clear STATE_CTRL to 0 (do NOT push idle prematurely — pushing idle breaks retrains
+     * unless soft-reset and is skipped before on_stream). */
     const uint8_t patOff = 0x00u;
     (void)auxDpcdWrite(0x00102u, &patOff, 1u);
-    IODelay(400);
+    IODelay(4000);
     wr(kLink + kRegStateCtrl, 0x00u);
-    wr(kLink + kRegStateCtrl, 0x100u); /* PUSH_IDLE */
-    IODelay(500);
-
-    /* Wait for DP_MAINLINK_READY_FOR_VIDEO (BIT(0)) per mainline dp_ctrl.c */
-    bool mlReady = false;
-    for (unsigned i = 0; i < 400u; ++i) {
-        const uint32_t ml = rd(kLink + kRegMainlinkReady);
-        gDp.lastMlReady = ml;
-        if (ml & 0x01u) {
-            mlReady = true;
-            break;
-        }
-        IODelay(50);
-    }
-    if (!mlReady) {
-        printf("TB710FU DP: warn mainlink not ready (0x%08x)\n", gDp.lastMlReady);
-    }
+    gDp.lastMlReady = rd(kLink + kRegMainlinkReady);
 
     gDp.trainedRateMbps = linkRateMbps;
     gDp.trainedLanes = lanes;
     gDp.swingLvl = v;
     gDp.preLvl = p;
     return true;
+}
+
+static bool selectActiveMode(ModeTiming &out) {
+    if (gDp.forceMode == 1) {
+        out = makeCeaMode(16u);
+        return true;
+    }
+    if (gDp.forceMode == 2) {
+        out = makeCeaMode(4u);
+        return true;
+    }
+    if (gDp.edidValid) {
+        out = selectModeForLink(gDp.edid, gDp.edidExtValid, gDp.edidExt,
+                                gDp.trainedLanes, gDp.trainedRateMbps);
+    } else {
+        out = makeCeaMode(16u);
+    }
+    return out.valid;
+}
+
+static void ackIntr2VideoBits() {
+    const uint32_t st = rd(kAhb + kRegIntrStatus2);
+    const uint32_t mask = (1u << 0) | (1u << 3) | (1u << 6) | (1u << 9);
+    if (st & mask) wr(kAhb + kRegIntrStatus2, (st & mask) << 1);
+}
+
+static bool linkStillLockedLocked() {
+    if (!gDp.mapped || gDp.trainedLanes == 0u) return false;
+    uint8_t st[6] = {};
+    if (auxDpcdRead(0x00202u, st, 6u) < 0) return false;
+    memcpy(gDp.lastTrainSt, st, 6u);
+    return crDone(st, gDp.trainedLanes) && eqDone(st, gDp.trainedLanes);
 }
 
 static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enableScanout) {
@@ -703,13 +730,38 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     wr(kLink + kRegSwMvid, mvid);
     wr(kLink + kRegSwNvid, nvid);
 
-    /* Transfer Unit (REG_DP_TU = tu_size_minus1 = 63, VALID_BOUNDARY = valid | (delay_start << 16)) */
+    /* Transfer Unit (REG_DP_TU = tu_size_minus1 = 63, VALID_BOUNDARY = valid | (delay_start << 16))
+     * plus exact 4-bit boundary moderation (REG_DP_VALID_BOUNDARY_2) when average valid symbols
+     * per TU can be hit without excess FIFO drift (e.g. 1080p60 @ 2x5400 -> 26.4 = (2*27+3*26)/5). */
     const uint32_t lclkKhz = gDp.trainedRateMbps * 100u; /* symbol rate in kHz */
     const uint64_t num = (uint64_t)m.pclkKhz * 24ULL * 64ULL;
     const uint64_t den = (uint64_t)lclkKhz * 8ULL * (uint64_t)gDp.trainedLanes;
     uint32_t validSym = (uint32_t)((num + den - 1ULL) / den);
     if (validSym < 1u) validSym = 1u;
     if (validSym > 64u) validSym = 64u;
+    uint32_t vb2 = 0u;
+    if (validSym > 1u && (num % den) != 0ULL) {
+        uint64_t bestErr = ~0ULL;
+        uint32_t bestUp = 0u, bestLo = 0u;
+        for (uint32_t up = 1u; up <= 15u; ++up) {
+            for (uint32_t lo = 1u; lo <= 15u; ++lo) {
+                const uint64_t lhs = (uint64_t)(up * validSym + lo * (validSym - 1u)) * den;
+                const uint64_t rhs = num * (uint64_t)(up + lo);
+                if (lhs < rhs) continue;
+                const uint64_t err = (lhs - rhs) / (uint64_t)(up + lo);
+                if (err < bestErr) {
+                    bestErr = err;
+                    bestUp = up;
+                    bestLo = lo;
+                    if (err == 0ULL) break;
+                }
+            }
+            if (bestErr == 0ULL) break;
+        }
+        if (bestUp && bestLo) {
+            vb2 = 1u | ((validSym - 1u) << 1) | (bestUp << 16) | (bestLo << 20);
+        }
+    }
     const uint32_t filler = (validSym < 64u) ? (64u - validSym) : 0u;
     const uint32_t extraLclk = (uint32_t)(((uint64_t)8u * (uint64_t)lclkKhz + m.pclkKhz - 1u) / m.pclkKhz);
     uint32_t delayStart = filler + extraLclk;
@@ -718,7 +770,7 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     if (delayStart > 1023u) delayStart = 1023u;
     wr(kLink + kRegValidBoundary, validSym | (delayStart << 16));
     wr(kLink + kRegTu, 63u); /* tu_size_minus1 */
-    wr(kLink + kRegValidBoundary2, 0u);
+    wr(kLink + kRegValidBoundary2, vb2);
 
     /* Reset P0 TPG/BIST before switching output mode */
     wr(kP0 + kRegTimingEngineEn, 0u);
@@ -726,26 +778,40 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     wr(kP0 + kRegBistEnable, 0u);
 
     if (enableBist) {
+        /* Exact mainline dp_panel.c:msm_dp_panel_tpg_enable() formulas, F1 clears,
+         * polarity=0, and register write order. */
         DpScanout::stop();
         gDp.scanoutActive = false;
+        const uint32_t dispVStart = vStart * hTotal + hStart;
+        const uint32_t dispVEnd = (vStart + m.vActive) * hTotal - 1u - m.hFront;
+        const uint32_t dispHctl = ((hStart + m.hActive - 1u) << 16) | hStart;
         wr(kP0 + kRegIntfHsyncCtl, (hTotal << 16) | m.hSync);
         wr(kP0 + kRegIntfVsyncPerF0, vTotal * hTotal);
         wr(kP0 + kRegIntfVsyncPwF0, m.vSync * hTotal);
-        wr(kP0 + kRegIntfDispVStartF0, vStart * hTotal);
-        wr(kP0 + kRegIntfDispVEndF0, (vStart + m.vActive) * hTotal - 1u);
+        wr(kP0 + kRegIntfVsyncPerF1, 0u);
+        wr(kP0 + kRegIntfVsyncPwF1, 0u);
+        wr(kP0 + kRegIntfDispHctl, dispHctl);
+        wr(kP0 + kRegIntfActHctl, 0u);
+        wr(kP0 + kRegIntfDispVStartF0, dispVStart);
+        wr(kP0 + kRegIntfDispVEndF0, dispVEnd);
+        wr(kP0 + kRegIntfDispVStartF1, 0u);
+        wr(kP0 + kRegIntfDispVEndF1, 0u);
         wr(kP0 + kRegIntfActVStartF0, 0u);
         wr(kP0 + kRegIntfActVEndF0, 0u);
-        wr(kP0 + kRegIntfDispHctl, ((hStart + m.hActive - 1u) << 16) | hStart);
-        wr(kP0 + kRegIntfActHctl, 0u);
-        wr(kP0 + kRegIntfPolCtl, (m.hSyncNeg ? 1u : 0u) | (m.vSyncNeg ? 2u : 0u));
-        wr(kP0 + kRegIntfConfig, 0u);
-        wr(kP0 + kRegTpgVideoCfg, 0x05u); /* BPP_8BIT | RGB */
+        wr(kP0 + kRegIntfActVStartF1, 0u);
+        wr(kP0 + kRegIntfActVEndF1, 0u);
+        wr(kP0 + kRegIntfPolCtl, 0u);
+        wr(kP0 + kRegTpgMainCtrl, 0x100u); /* CHECKERED_RECT_PATTERN */
+        wr(kP0 + kRegTpgVideoCfg, 0x05u);  /* BPP_8BIT | RGB */
         wr(kP0 + kRegBistEnable, 0x01u);
         wr(kP0 + kRegTimingEngineEn, 0x01u);
-        wr(kP0 + kRegTpgMainCtrl, 0x100u); /* CHECKERED_RECT_PATTERN */
+        ackIntr2VideoBits();
         wr(kLink + kRegStateCtrl, 0x80u);  /* SEND_VIDEO */
-        IODelay(20000);
-        gDp.lastIntr2 = rd(kAhb + kRegIntrStatus2);
+        for (unsigned i = 0; i < 400u; ++i) {
+            gDp.lastIntr2 = rd(kAhb + kRegIntrStatus2);
+            if (gDp.lastIntr2 & 0x01u) break;
+            IODelay(100);
+        }
         gDp.lastMlReady = rd(kLink + kRegMainlinkReady);
         gDp.bistActive = true;
         gDp.stage = 5;
@@ -754,6 +820,7 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
         if (DpScanout::start(m.hActive, m.hBlank, m.hFront, m.hSync,
                              m.vActive, m.vBlank, m.vFront, m.vSync,
                              m.hSyncNeg, m.vSyncNeg)) {
+            ackIntr2VideoBits();
             wr(kLink + kRegStateCtrl, 0x80u); /* SEND_VIDEO from DPU INTF_0 */
             for (unsigned i = 0; i < 400u; ++i) {
                 gDp.lastIntr2 = rd(kAhb + kRegIntrStatus2);
@@ -908,13 +975,8 @@ static void runBringupLocked() {
         return;
     }
 
-    /* Pick the best EDID/CEA mode that fits within the actual trained link bandwidth */
-    if (gDp.edidValid) {
-        gDp.mode = selectModeForLink(gDp.edid, gDp.edidExtValid, gDp.edidExt,
-                                     gDp.trainedLanes, gDp.trainedRateMbps);
-    } else {
-        gDp.mode = makeCeaMode(16u);
-    }
+    /* Pick the best EDID/CEA mode (or forced override via kern.tb710fu_dp_mode) */
+    (void)selectActiveMode(gDp.mode);
 
     gDp.stage = 4;
     gDp.lastErr = 0;
@@ -937,12 +999,24 @@ static void dpWorker(void *, wait_result_t) {
         gDp.workPending = false;
         const bool retrain = gDp.retrainReq;
         gDp.retrainReq = false;
-        if (retrain || gDp.stage < 4 || gDp.hpdState == 0u) {
+        if (retrain && gDp.hpdIrq != 0u && gDp.stage == 5 &&
+            gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u &&
+            linkStillLockedLocked()) {
+            /* Spurious/benign HPD_IRQ while sink still holds CR+EQ+ALIGN lock: keep stream live */
+            gDp.hpdIrq = 0u;
+        } else if (retrain || gDp.stage < 4 || gDp.hpdState == 0u) {
             runBringupLocked();
-        } else if (gDp.stage >= 4 &&
-                   (gDp.bistWanted != gDp.bistActive ||
-                    (!gDp.bistWanted && gDp.scanoutWanted != gDp.scanoutActive))) {
-            (void)configureVideoOutput(gDp.mode, gDp.bistWanted, gDp.scanoutWanted);
+        } else if (gDp.stage >= 4) {
+            ModeTiming desired = gDp.mode;
+            (void)selectActiveMode(desired);
+            const bool modeChanged = (desired.hActive != gDp.mode.hActive ||
+                                      desired.vActive != gDp.mode.vActive ||
+                                      desired.pclkKhz != gDp.mode.pclkKhz);
+            if (modeChanged || gDp.bistWanted != gDp.bistActive ||
+                (!gDp.bistWanted && gDp.scanoutWanted != gDp.scanoutActive)) {
+                gDp.mode = desired;
+                (void)configureVideoOutput(gDp.mode, gDp.bistWanted, gDp.scanoutWanted);
+            }
         }
         IOLockUnlock(gDp.lock);
     }
@@ -1018,12 +1092,73 @@ static int dpRetrainSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_re
         IOLockLock(gDp.lock);
         if (val == 2) gDp.flipRevProbe = !gDp.flipRevProbe;
         else if (val == 1) gDp.flipRevProbe = false;
+        gDp.hpdIrq = 0u;
         gDp.retrainReq = true;
         gDp.workPending = true;
         IOLockWakeup(gDp.lock, &gDp.workPending, false);
         IOLockUnlock(gDp.lock);
     }
     return 0;
+}
+
+static int dpModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = gDp.forceMode;
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return 22;
+    IOLockLock(gDp.lock);
+    gDp.forceMode = val;
+    gDp.workPending = true;
+    IOLockWakeup(gDp.lock, &gDp.workPending, false);
+    IOLockUnlock(gDp.lock);
+    return 0;
+}
+
+static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    char buf[1024];
+    uint8_t ds[4] = {}, rdInt = 0u, lcfg[9] = {}, post[8] = {}, pwr = 0u;
+    uint32_t c[12] = {};
+    IOLockLock(gDp.lock);
+    DpPhy::readClockDbg(c);
+    if (gDp.mapped) {
+        (void)auxDpcdRead(0x00005u, ds, 4u);
+        (void)auxDpcdRead(0x0000eu, &rdInt, 1u);
+        (void)auxDpcdRead(0x00100u, lcfg, 9u);
+        (void)auxDpcdRead(0x00200u, post, 8u);
+        (void)auxDpcdRead(0x00600u, &pwr, 1u);
+        snprintf(buf, sizeof(buf),
+                 "fm=%d mode=(%u,%u,%u,%u %u,%u,%u,%u hn=%d vn=%d) "
+                 "dpcd=(ds=%02x.%02x.%02x.%02x ri=%02x pwr=%02x lcfg=%02x.%02x.%02x/%02x.%02x "
+                 "post=%02x.%02x.%02x.%02x.%02x.%02x.%02x.%02x) "
+                 "lnk=(mc=%x sc=%x cc=%x m=%u n=%u tot=%x st=%x swp=%x act=%x misc=%x vb=%x vb2=%x lm=%x mr=%x tu=%x) "
+                 "p0=(bist=%x te=%x ic=%x tpg=%x tcfg=%x dto=%x af=%x) "
+                 "ahb=(cc=%x ca=%x i1=%x i2=%x) "
+                 "cc=(p0=%x/%x m=%u n=%x d=%x cb=%x l=%x/%x div=%x lcb=%x icb=%x acb=%x)",
+                 gDp.forceMode,
+                 gDp.mode.hActive, gDp.mode.hBlank, gDp.mode.hFront, gDp.mode.hSync,
+                 gDp.mode.vActive, gDp.mode.vBlank, gDp.mode.vFront, gDp.mode.vSync,
+                 gDp.mode.hSyncNeg ? 1 : 0, gDp.mode.vSyncNeg ? 1 : 0,
+                 ds[0], ds[1], ds[2], ds[3], rdInt, pwr,
+                 lcfg[0], lcfg[1], lcfg[2], lcfg[7], lcfg[8],
+                 post[0], post[1], post[2], post[3], post[4], post[5], post[6], post[7],
+                 rd(kLink + kRegMainlinkCtrl), rd(kLink + kRegStateCtrl), rd(kLink + kRegConfigCtrl),
+                 rd(kLink + kRegSwMvid), rd(kLink + kRegSwNvid),
+                 rd(kLink + kRegTotalHorVer), rd(kLink + kRegStartHorVer),
+                 rd(kLink + kRegSyncWidthPol), rd(kLink + kRegActiveHorVer),
+                 rd(kLink + kRegMisc1Misc0), rd(kLink + kRegValidBoundary),
+                 rd(kLink + kRegValidBoundary2), rd(kLink + kRegLaneMapping),
+                 rd(kLink + kRegMainlinkReady), rd(kLink + kRegTu),
+                 rd(kP0 + kRegBistEnable), rd(kP0 + kRegTimingEngineEn), rd(kP0 + kRegIntfConfig),
+                 rd(kP0 + kRegTpgMainCtrl), rd(kP0 + kRegTpgVideoCfg),
+                 rd(kP0 + kRegDscDto), rd(kP0 + kRegAsyncFifoCfg),
+                 rd(kAhb + kRegClkCtrl), rd(kAhb + kRegClkActive),
+                 rd(kAhb + kRegIntrStatus), rd(kAhb + kRegIntrStatus2),
+                 c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]);
+    } else {
+        snprintf(buf, sizeof(buf), "unmapped");
+    }
+    IOLockUnlock(gDp.lock);
+    return sysctl_handle_string(oid, buf, sizeof(buf), req);
 }
 
 static void start() {
@@ -1069,6 +1204,24 @@ static void start() {
     gDpScanoutOid.oid_fmt = "I";
     gDpScanoutOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gDpScanoutOid);
+
+    gDpModeOid.oid_parent = &sysctl__kern_children;
+    gDpModeOid.oid_number = OID_AUTO;
+    gDpModeOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gDpModeOid.oid_name = "tb710fu_dp_mode";
+    gDpModeOid.oid_handler = dpModeSysctl;
+    gDpModeOid.oid_fmt = "I";
+    gDpModeOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gDpModeOid);
+
+    gDpDiagOid.oid_parent = &sysctl__kern_children;
+    gDpDiagOid.oid_number = OID_AUTO;
+    gDpDiagOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gDpDiagOid.oid_name = "tb710fu_dp_diag";
+    gDpDiagOid.oid_handler = dpDiagSysctl;
+    gDpDiagOid.oid_fmt = "A";
+    gDpDiagOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gDpDiagOid);
 
     thread_t th = nullptr;
     if (kernel_thread_start(dpWorker, nullptr, &th) == KERN_SUCCESS) {

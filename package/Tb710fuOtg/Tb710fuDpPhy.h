@@ -507,6 +507,23 @@ static void readAuxDbg(uint32_t *pd, uint32_t *ov, uint32_t *md,
     if (ld) *ld = rd(gPhy.dispCc, kDispCcDptx0LinkDiv);
 }
 
+static void readClockDbg(uint32_t out[12]) {
+    for (int i = 0; i < 12; ++i) out[i] = 0u;
+    if (!gPhy.mapped) return;
+    out[0] = rd(gPhy.dispCc, kDispCcDptx0Pixel0CmdRcgr);
+    out[1] = rd(gPhy.dispCc, kDispCcDptx0Pixel0CfgRcgr);
+    out[2] = rd(gPhy.dispCc, kDispCcDptx0Pixel0M);
+    out[3] = rd(gPhy.dispCc, kDispCcDptx0Pixel0N);
+    out[4] = rd(gPhy.dispCc, kDispCcDptx0Pixel0D);
+    out[5] = rd(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr);
+    out[6] = rd(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr);
+    out[7] = rd(gPhy.dispCc, kDispCcDptx0LinkCfgRcgr);
+    out[8] = rd(gPhy.dispCc, kDispCcDptx0LinkDiv);
+    out[9] = rd(gPhy.dispCc, kDispCcDptx0LinkCbcr);
+    out[10] = rd(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr);
+    out[11] = rd(gPhy.dispCc, kDispCcDptx0AuxCbcr);
+}
+
 static void powerOff() {
     if (gPhy.mapped) {
         wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x00u);
