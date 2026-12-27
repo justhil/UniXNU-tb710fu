@@ -1957,15 +1957,15 @@ extern "C" int tb710fu_panel_switch_hz(unsigned targetHz);
 
 extern "C" bool tb710fu_panel_switch_busy(void)
 {
-    return __atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_ACQUIRE) != 0u;
+    return __atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_SEQ_CST) != 0u;
 }
 
 extern "C" bool tb710fu_panel_flip_enter(void)
 {
-    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_ACQUIRE) != 0u) return false;
-    __atomic_fetch_add(&gFlipInFlight, 1u, __ATOMIC_ACQ_REL);
-    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_ACQUIRE) != 0u) {
-        __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_SEQ_CST) != 0u) return false;
+    __atomic_fetch_add(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_SEQ_CST) != 0u) {
+        __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
         return false;
     }
     return true;
@@ -1973,7 +1973,7 @@ extern "C" bool tb710fu_panel_flip_enter(void)
 
 extern "C" void tb710fu_panel_flip_leave(void)
 {
-    __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
 }
 
 typedef void (*Tb710fuDpFlipFn)(uint32_t iova, uint32_t stride, uint32_t fw, uint32_t fh,
@@ -2399,10 +2399,10 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
 
     /* Serialize against direct-scanout flip() so CTL_0 (0x15018) and INTF timing
      * flush never collide mid-frame across 144 <-> 120/60 Hz switches. */
-    __atomic_store_n(&gPanelSwitchInFlight, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPanelSwitchInFlight, 1u, __ATOMIC_SEQ_CST);
     bool flipQuiesced = false;
     for (unsigned i = 0; i < 1000u; ++i) {
-        if (__atomic_load_n(&gFlipInFlight, __ATOMIC_ACQUIRE) == 0u &&
+        if (__atomic_load_n(&gFlipInFlight, __ATOMIC_SEQ_CST) == 0u &&
             !(scanoutWord(ctl, kCtlFlushStatus) & 0x3u)) {
             flipQuiesced = true;
             break;
@@ -2410,7 +2410,7 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
         IODelay(20);
     }
     if (!flipQuiesced) {
-        __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
         printf("TB710FU GopDisplay: switch_hz aborted (flip/CTL busy target=%u flush=%08x)\n",
                targetHz, scanoutWord(ctl, kCtlFlushStatus));
         return -9;
@@ -2436,7 +2436,7 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
     }
     if (!inActiveVideo) {
         tb710fu_vblank_switch_quiet(false);
-        __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
         printf("TB710FU GopDisplay: switch_hz aborted (no active video line=%u target=%u)\n",
                activeLine, targetHz);
         return -10;
@@ -2458,7 +2458,7 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
     dsi[0x21e8u / 4u] = 0u;
     __asm__ volatile("dsb sy" ::: "memory");
     tb710fu_vblank_switch_quiet(false);
-    __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
 
     const unsigned measured = verifyPhysicalRate(hwTargetHz);
     printf("TB710FU GopDisplay: switch_hz mode=%s target=%u hw=%u htotal=%u->%u line=%u frame=%u->%u stepped=%u dcs=%u measured=%u\n",

@@ -67,6 +67,7 @@ constexpr uint32_t kCtlStart         = 0x01cu;
 constexpr uint32_t kCtlLayer2Ext     = 0x048u;
 constexpr uint32_t kCtlLayer2Ext2    = 0x078u;
 constexpr uint32_t kCtlLayer2Ext3    = 0x0a8u;
+constexpr uint32_t kCtlLayer2Ext4    = 0x0c0u; /* CTL_LAYER_EXT4(LM_2) = 0xb8 + 2*4 (DPU >= 9.0) */
 constexpr uint32_t kCtlIntfActive    = 0x0f4u;
 constexpr uint32_t kCtlFetchPipeAct  = 0x0fcu;
 constexpr uint32_t kCtlIntfFlush     = 0x110u;
@@ -157,10 +158,10 @@ static void programCrop(uint32_t fbW, uint32_t fbH, uint32_t outW, uint32_t outH
 static void onLiveFrame(uint32_t iova, uint32_t stride, uint32_t fw, uint32_t fh,
                         bool ubwc, uint32_t uPixOff, uint32_t uPixPitch,
                         uint32_t uFlagPitch, uint32_t uCtrl) {
-    if (!__atomic_load_n(&gScanout.active, __ATOMIC_ACQUIRE)) return;
-    __atomic_fetch_add(&gScanout.inFlip, 1u, __ATOMIC_ACQ_REL);
-    if (!__atomic_load_n(&gScanout.active, __ATOMIC_ACQUIRE) || !gScanout.mapped || !iova || !fw || !fh) {
-        __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&gScanout.active, __ATOMIC_SEQ_CST)) return;
+    __atomic_fetch_add(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&gScanout.active, __ATOMIC_SEQ_CST) || !gScanout.mapped || !iova || !fw || !fh) {
+        __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);
         return;
     }
     const uint32_t err = rd(kSsppDma2 + kSsppErrStatus);
@@ -195,13 +196,13 @@ static void onLiveFrame(uint32_t iova, uint32_t stride, uint32_t fw, uint32_t fh
     gScanout.fbStride = stride;
     gScanout.fbPhys = iova;
     __atomic_fetch_add(&gScanout.liveFlips, 1u, __ATOMIC_RELAXED);
-    __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);
 }
 
 static void stop() {
     if (tb710fu_dpu_set_dp_mirror) tb710fu_dpu_set_dp_mirror(nullptr);
-    __atomic_store_n(&gScanout.active, 0u, __ATOMIC_RELEASE);
-    for (unsigned i = 0; i < 500u && __atomic_load_n(&gScanout.inFlip, __ATOMIC_ACQUIRE) != 0u; ++i) {
+    __atomic_store_n(&gScanout.active, 0u, __ATOMIC_SEQ_CST);
+    for (unsigned i = 0; i < 500u && __atomic_load_n(&gScanout.inFlip, __ATOMIC_SEQ_CST) != 0u; ++i) {
         IODelay(20);
     }
     if (!gScanout.mapped) return;
@@ -212,6 +213,7 @@ static void stop() {
     wr(kCtl2 + kCtlLayer2Ext, 0u);
     wr(kCtl2 + kCtlLayer2Ext2, 0u);
     wr(kCtl2 + kCtlLayer2Ext3, 0u);
+    wr(kCtl2 + kCtlLayer2Ext4, 0u);
     wr(kCtl2 + kCtlFetchPipeAct, 0u);
     wr(kCtl2 + kCtlIntfActive, 0u);
     wr(kCtl2 + kCtlIntfFlush, 1u << 0);
@@ -304,13 +306,16 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     wr(kIntf0 + kIntfPolarityCtl, (hSyncNeg ? 1u : 0u) | (vSyncNeg ? 2u : 0u));
     wr(kIntf0 + kIntfFrameLineEn, 1u);
 
-    /* 4. Bind SSPP_DMA2 -> LM_2 STAGE_0 (CTL_LAYER_EXT2[3:0] = 1, per dpu_hw_ctl.c),
-     *    set BORDER_OUT and CTL_DEFAULT_GROUP_ID << 28, flush with DMA2=BIT(24). */
+    /* 4. Bind SSPP_DMA2 -> LM_2 DPU_STAGE_0 (i=1 => mix_ext=2 in CTL_LAYER_EXT2[3:0],
+     *    since i=0/DPU_STAGE_BASE skips LM_BLEND0_OP per dpu_hw_lm.c & dpu_hw_ctl.c),
+     *    clear EXT4 (DPU >= 9.0), set BORDER_OUT and CTL_DEFAULT_GROUP_ID << 28,
+     *    flush with DMA2=BIT(24). */
     wr(kCtl2 + kCtlTop, kCtlTopDefaultGrp);
     wr(kCtl2 + kCtlLayer2, kCtlBorderOut);
     wr(kCtl2 + kCtlLayer2Ext, 0u);
-    wr(kCtl2 + kCtlLayer2Ext2, 1u);       /* SSPP_DMA2 on STAGE_0 */
+    wr(kCtl2 + kCtlLayer2Ext2, 2u);       /* SSPP_DMA2 on DPU_STAGE_0 (mix_ext = 2) */
     wr(kCtl2 + kCtlLayer2Ext3, 0u);
+    wr(kCtl2 + kCtlLayer2Ext4, 0u);
     wr(kCtl2 + kCtlFetchPipeAct, 1u << 2); /* DMA2 fetch pipe active */
     wr(kCtl2 + kCtlIntfActive, 1u << 0);   /* INTF_0 active */
     wr(kCtl2 + kCtlIntfFlush, 1u << 0);    /* INTF_0 flush */
