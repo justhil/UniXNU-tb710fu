@@ -318,6 +318,15 @@ diagnostic = true
 description = "Diagnostic touch controller fuse/self-test override."
 
 [[bootarg]]
+name = "tb710fu-touch-hz"
+type = "u32"
+default = "0"
+driver = "Tb710fuInput"
+layer = "L1"
+diagnostic = false
+description = "Override continuous drag touch HID pacing rate in Hz (30..240; 0 = auto <=120 Hz)."
+
+[[bootarg]]
 name = "tb710fu-touch-irq"
 type = "u32"
 default = "1"

@@ -151,6 +151,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | `tb710fu-perfctl` | `u32` | `1` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Enable event-driven sched_perfcontrol (CLPC-lite) fast ramp hooks. |
 | `tb710fu-touch` | `u32` | `0` | L1 | no | `Tb710fuInput` | NT36532 SPI touch + Pogo keyboard/touchpad stage (3 = full active). |
 | `tb710fu-touch-fuse` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Diagnostic touch controller fuse/self-test override. |
+| `tb710fu-touch-hz` | `u32` | `0` | L1 | no | `Tb710fuInput` | Override continuous drag touch HID pacing rate in Hz (`30..240`; `0` = auto <=120 Hz). |
 | `tb710fu-touch-irq` | `u32` | `1` | L1 | no | `Tb710fuInput` | Enable interrupt-driven NT36532 touch sampling (0 = polling fallback). |
 | `tb710fu-touch-pointer` | `u32` | `0` | L1 | no | `Tb710fuInput` | Touch pointer mode override. |
 | `tb710fu-ucsi` | `u32` | `1` | L1.5 | no | `Tb710fuPower` | Enable Qualcomm PMIC GLINK UCSI Type-C connector state machine. |
