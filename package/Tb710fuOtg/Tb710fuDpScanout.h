@@ -1,16 +1,15 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * TB710FU (SM8650) DPU 10.0 INTF_0 -> mdss_dp0 live mirror scanout pipeline.
  *
- * Uses strictly non-overlapping DPU blocks from the internal dual-DSI panel
+ * Uses strictly non-overlapping DPU blocks from the internal 4-pipe dual-DSI panel
  * (verified against Linux mainline dpu_10_0_sm8650.h, dpu_hw_ctl.c, dpu_hw_intf.c):
- *   Internal panel: CTL_0 (0x15000), LM_0/1 (0x44000/0x45000), PP_0/1 (0x69000/0x6a000),
- *                   INTF_1/2 (0x35000/0x36000), SSPP_VIG0..3 (0x4000..0xa000).
- *   External DP0:   CTL_2 (0x17000), LM_2 (0x46000), PP_2 (0x6b000),
- *                   INTF_0 (0x34000), SSPP_DMA2 (0x28000).
+ *   Internal 4-pipe panel: LM_0..3 (0x44000..0x47000), PP_0..3 (0x69000..0x6c000),
+ *                          INTF_1/2 (0x35000/0x36000), SSPP_VIG0..3 (0x4000..0xa000), CTL_0..3.
+ *   External DP0:          CTL_4 (0x19000), LM_4 (0x48000), PP_4 (0x6d000, mux=4),
+ *                          INTF_0 (0x34000), SSPP_DMA2 (0x28000).
  *
- * Hooks tb710fu_dpu_set_dp_mirror() so every internal dpu-scanout=2 flip updates
- * SSPP_DMA2 + CTL_2 in lockstep (supporting both linear and UBWC 4.0 frames),
- * falling back to PE_current_console() until the first live frame arrives.
+ * start() also scans CTL_0..5 live ownership and refuses to touch any block claimed
+ * by the internal display so DP hotplug can never disturb internal scanout.
  */
 #pragma once
 
@@ -30,10 +29,12 @@ constexpr uint32_t kDpuBytes = 0x8f000u;
 constexpr uint32_t kSsppVig0  = 0x04000u;
 constexpr uint32_t kSsppDma0  = 0x24000u;
 constexpr uint32_t kSsppDma2  = 0x28000u;
-constexpr uint32_t kCtl2      = 0x17000u;
+constexpr uint32_t kCtl0      = 0x15000u;
+constexpr uint32_t kCtl4      = 0x19000u;
 constexpr uint32_t kIntf0     = 0x34000u;
 constexpr uint32_t kLm0       = 0x44000u;
-constexpr uint32_t kLm2       = 0x46000u;
+constexpr uint32_t kLm4       = 0x48000u;
+constexpr uint32_t kPp4MuxIdx = 4u;       /* PINGPONG_4 (0x6d000) -> INTF_0 */
 
 /* SSPP registers */
 constexpr uint32_t kSsppSrcSize      = 0x000u;
@@ -59,26 +60,33 @@ constexpr uint32_t kLmBorderColor1   = 0x010u;
 constexpr uint32_t kLmBlend0Op       = 0x020u;
 constexpr uint32_t kLmBlend0ConstAlp = 0x024u;
 
-/* CTL registers (verified against mainline dpu_hw_ctl.c for DPU >= 7.0 / 10.0) */
-constexpr uint32_t kCtlLayer2        = 0x008u;
+/* CTL registers (verified against mainline dpu_hw_ctl.c for DPU >= 9.0 / 10.0, LM_4) */
+constexpr uint32_t kCtlLayer4        = 0x010u; /* CTL_LAYER(LM_4)      = 0x000 + 4*4 */
 constexpr uint32_t kCtlTop           = 0x014u;
 constexpr uint32_t kCtlFlush         = 0x018u;
 constexpr uint32_t kCtlStart         = 0x01cu;
-constexpr uint32_t kCtlLayer2Ext     = 0x048u;
-constexpr uint32_t kCtlLayer2Ext2    = 0x078u;
-constexpr uint32_t kCtlLayer2Ext3    = 0x0a8u;
-constexpr uint32_t kCtlLayer2Ext4    = 0x0c0u; /* CTL_LAYER_EXT4(LM_2) = 0xb8 + 2*4 (DPU >= 9.0) */
+constexpr uint32_t kCtlLayer4Ext     = 0x050u; /* CTL_LAYER_EXT(LM_4)  = 0x040 + 4*4 */
+constexpr uint32_t kCtlLayer4Ext2    = 0x080u; /* CTL_LAYER_EXT2(LM_4) = 0x070 + 4*4 */
+constexpr uint32_t kCtlLayer4Ext3    = 0x0b0u; /* CTL_LAYER_EXT3(LM_4) = 0x0a0 + 4*4 */
+constexpr uint32_t kCtlLayer4Ext4    = 0x0c8u; /* CTL_LAYER_EXT4(LM_4) = 0x0b8 + 4*4 */
 constexpr uint32_t kCtlIntfActive    = 0x0f4u;
 constexpr uint32_t kCtlFetchPipeAct  = 0x0fcu;
 constexpr uint32_t kCtlIntfFlush     = 0x110u;
+constexpr uint32_t kCtlPeriphFlush   = 0x128u;
+constexpr uint32_t kCtlPipeActive    = 0x12cu;
+constexpr uint32_t kCtlLayerActive   = 0x130u;
 
 constexpr uint32_t kCtlTopDefaultGrp = 0xfu << 28; /* CTL_DEFAULT_GROUP_ID << 28 */
 constexpr uint32_t kCtlBorderOut     = 1u << 24;   /* CTL_MIXER_BORDER_OUT */
-constexpr uint32_t kCtlFlushLm2      = 1u << 8;
+constexpr uint32_t kCtlFlushLm4      = 1u << 10;   /* LM_4 */
 constexpr uint32_t kCtlFlushCtl      = 1u << 17;
-constexpr uint32_t kCtlFlushDma2     = 1u << 24;   /* SSPP_DMA2 (NOT BIT(13) which is DMA4!) */
-constexpr uint32_t kCtlFlushIntf     = 1u << 31;
-constexpr uint32_t kCtlFlushMask     = kCtlFlushDma2 | kCtlFlushLm2 | kCtlFlushCtl | kCtlFlushIntf;
+constexpr uint32_t kCtlFlushDma2     = 1u << 24;   /* SSPP_DMA2 */
+constexpr uint32_t kCtlFlushPeriph   = 1u << 30;   /* PERIPH_IDX (DPU >= 7.0) */
+constexpr uint32_t kCtlFlushIntf     = 1u << 31;   /* INTF_IDX */
+constexpr uint32_t kCtlFlushMask     = kCtlFlushDma2 | kCtlFlushLm4 | kCtlFlushCtl |
+                                       kCtlFlushPeriph | kCtlFlushIntf;
+constexpr uint32_t kFetchBitDma2     = 1u << 2;    /* fetch_tbl[SSPP_DMA2] = 2 */
+constexpr uint32_t kLayerBitLm4      = 1u << 4;    /* lm_tbl[LM_4] = 4 */
 
 /* INTF_0 registers (verified against mainline dpu_hw_intf.c) */
 constexpr uint32_t kIntfTimingEn     = 0x000u;
@@ -114,6 +122,8 @@ struct State {
     uint32_t vigOpMode;
     uint32_t vigUbwcCtrl;
     uint32_t dma2Errs;
+    uint32_t ownerGuardMask; /* bit0=ctl4 busy, bit1=lm4 busy, bit2=dma2 busy, bit3=pp4 busy */
+    uint32_t panelCtlMask;   /* bitmask of CTL_0..5 with active INTF_1/2 */
     volatile uint32_t liveFlips;
     volatile uint32_t inFlip;
 };
@@ -192,11 +202,39 @@ static void onLiveFrame(uint32_t iova, uint32_t stride, uint32_t fw, uint32_t fh
         wr(kSsppDma2 + kSsppSrcOpMode, gScanout.vigOpMode);
         wr(kSsppDma2 + kSsppUbwcCtrl, gScanout.vigUbwcCtrl);
     }
-    wr(kCtl2 + kCtlFlush, kCtlFlushDma2 | kCtlFlushLm2);
+    wr(kCtl4 + kCtlFlush, kCtlFlushDma2 | kCtlFlushLm4 | kCtlFlushCtl);
     gScanout.fbStride = stride;
     gScanout.fbPhys = iova;
     __atomic_fetch_add(&gScanout.liveFlips, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);
+}
+
+static uint32_t checkOwnership() {
+    uint32_t panelMask = 0u;
+    uint32_t busy = 0u;
+    for (uint32_t c = 0; c < 6u; ++c) {
+        const uint32_t base = kCtl0 + c * 0x1000u;
+        const uint32_t intfAct = rd(base + kCtlIntfActive);
+        if (!intfAct) continue;
+        if (intfAct & 0x06u) panelMask |= (1u << c); /* INTF_1 or INTF_2 (internal dual-DSI) */
+        if (c == 4u && (intfAct & ~0x01u)) busy |= 1u;
+        if (c != 4u) {
+            if (rd(base + kCtlFetchPipeAct) & kFetchBitDma2) busy |= 4u;
+            if (rd(base + kCtlLayerActive) & kLayerBitLm4) busy |= 2u;
+            if (rd(base + kCtlLayer4) & ~kCtlBorderOut) busy |= 2u;
+            if (rd(base + kCtlLayer4Ext) || rd(base + kCtlLayer4Ext2) ||
+                rd(base + kCtlLayer4Ext3) || rd(base + kCtlLayer4Ext4)) {
+                busy |= 2u;
+            }
+        }
+    }
+    if ((rd(0x35000u + kIntfMux) & 0x7u) == kPp4MuxIdx ||
+        (rd(0x36000u + kIntfMux) & 0x7u) == kPp4MuxIdx) {
+        busy |= 8u;
+    }
+    gScanout.panelCtlMask = panelMask;
+    gScanout.ownerGuardMask = busy;
+    return busy;
 }
 
 static void stop() {
@@ -209,15 +247,18 @@ static void stop() {
 
     wr(kIntf0 + kIntfFrameLineEn, 0u);
     wr(kIntf0 + kIntfTimingEn, 0u);
-    wr(kCtl2 + kCtlLayer2, 0u);
-    wr(kCtl2 + kCtlLayer2Ext, 0u);
-    wr(kCtl2 + kCtlLayer2Ext2, 0u);
-    wr(kCtl2 + kCtlLayer2Ext3, 0u);
-    wr(kCtl2 + kCtlLayer2Ext4, 0u);
-    wr(kCtl2 + kCtlFetchPipeAct, 0u);
-    wr(kCtl2 + kCtlIntfActive, 0u);
-    wr(kCtl2 + kCtlIntfFlush, 1u << 0);
-    wr(kCtl2 + kCtlFlush, kCtlFlushMask);
+    wr(kCtl4 + kCtlLayer4, 0u);
+    wr(kCtl4 + kCtlLayer4Ext, 0u);
+    wr(kCtl4 + kCtlLayer4Ext2, 0u);
+    wr(kCtl4 + kCtlLayer4Ext3, 0u);
+    wr(kCtl4 + kCtlLayer4Ext4, 0u);
+    wr(kCtl4 + kCtlFetchPipeAct, 0u);
+    wr(kCtl4 + kCtlPipeActive, 0u);
+    wr(kCtl4 + kCtlLayerActive, 0u);
+    wr(kCtl4 + kCtlIntfActive, 0u);
+    wr(kCtl4 + kCtlIntfFlush, 1u << 0);
+    wr(kCtl4 + kCtlPeriphFlush, 1u << 0);
+    wr(kCtl4 + kCtlFlush, kCtlFlushMask);
     IODelay(2000);
 }
 
@@ -226,6 +267,13 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
                   bool hSyncNeg, bool vSyncNeg) {
     if (hActive < 640u || vActive < 480u) return false;
     if (!ensureMapped()) return false;
+
+    const uint32_t busy = checkOwnership();
+    if (busy != 0u) {
+        printf("TB710FU DP Scanout: ABORT DPU collision guard=0x%x panelCtl=0x%x\n",
+               busy, gScanout.panelCtlMask);
+        return false;
+    }
 
     PE_Video video = {};
     if (PE_current_console(&video) != 0 || !video.v_baseAddr || !video.v_rowBytes ||
@@ -268,21 +316,21 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     wr(kSsppDma2 + kSsppSrcOpMode, vigOpMode);
     wr(kSsppDma2 + kSsppUbwcCtrl, vigUbwcCtrl);
 
-    /* 2. Program LM_2 */
+    /* 2. Program LM_4 (dedicated external DP mixer, zero DSPP overlap with internal 4-pipe panel) */
     uint32_t blendOp = rd(kLm0 + kLmBlend0Op);
     uint32_t blendAlp = rd(kLm0 + kLmBlend0ConstAlp);
     if (blendOp == 0u) {
         blendOp = 0x00000100u; /* opaque FG const alpha */
         blendAlp = 0x00ff00ffu;
     }
-    wr(kLm2 + kLmOpMode, 0u);
-    wr(kLm2 + kLmOutSize, (vActive << 16) | hActive);
-    wr(kLm2 + kLmBorderColor0, 0u);
-    wr(kLm2 + kLmBorderColor1, 0u);
-    wr(kLm2 + kLmBlend0Op, blendOp);
-    wr(kLm2 + kLmBlend0ConstAlp, blendAlp);
+    wr(kLm4 + kLmOpMode, 0u);
+    wr(kLm4 + kLmOutSize, (vActive << 16) | hActive);
+    wr(kLm4 + kLmBorderColor0, 0u);
+    wr(kLm4 + kLmBorderColor1, 0u);
+    wr(kLm4 + kLmBlend0Op, blendOp);
+    wr(kLm4 + kLmBlend0ConstAlp, blendAlp);
 
-    /* 3. Program INTF_0 timing engine (INTF_MUX=2 binds PP_2 -> INTF_0) */
+    /* 3. Program INTF_0 timing engine (INTF_MUX=4 binds PP_4 -> INTF_0) */
     const uint32_t hTotal = hActive + hBlank;
     const uint32_t vTotal = vActive + vBlank;
     const uint32_t hBack = (hBlank > hFront + hSync) ? (hBlank - hFront - hSync) : 16u;
@@ -290,7 +338,7 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     const uint32_t hStart = hSync + hBack;
     const uint32_t vStart = vSync + vBack;
 
-    wr(kIntf0 + kIntfMux, (rd(kIntf0 + kIntfMux) & ~0xfu) | 2u); /* PP_2 -> INTF_0 */
+    wr(kIntf0 + kIntfMux, (rd(kIntf0 + kIntfMux) & ~0xfu) | kPp4MuxIdx); /* PP_4 -> INTF_0 */
     wr(kIntf0 + kIntfHsyncCtl, (hTotal << 16) | hSync);
     wr(kIntf0 + kIntfVsyncPerF0, vTotal * hTotal);
     wr(kIntf0 + kIntfVsyncPwF0, vSync * hTotal);
@@ -306,21 +354,23 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     wr(kIntf0 + kIntfPolarityCtl, (hSyncNeg ? 1u : 0u) | (vSyncNeg ? 2u : 0u));
     wr(kIntf0 + kIntfFrameLineEn, 1u);
 
-    /* 4. Bind SSPP_DMA2 -> LM_2 DPU_STAGE_0 (i=1 => mix_ext=2 in CTL_LAYER_EXT2[3:0],
-     *    since i=0/DPU_STAGE_BASE skips LM_BLEND0_OP per dpu_hw_lm.c & dpu_hw_ctl.c),
-     *    clear EXT4 (DPU >= 9.0), set BORDER_OUT and CTL_DEFAULT_GROUP_ID << 28,
-     *    flush with DMA2=BIT(24). */
-    wr(kCtl2 + kCtlTop, kCtlTopDefaultGrp);
-    wr(kCtl2 + kCtlLayer2, kCtlBorderOut);
-    wr(kCtl2 + kCtlLayer2Ext, 0u);
-    wr(kCtl2 + kCtlLayer2Ext2, 2u);       /* SSPP_DMA2 on DPU_STAGE_0 (mix_ext = 2) */
-    wr(kCtl2 + kCtlLayer2Ext3, 0u);
-    wr(kCtl2 + kCtlLayer2Ext4, 0u);
-    wr(kCtl2 + kCtlFetchPipeAct, 1u << 2); /* DMA2 fetch pipe active */
-    wr(kCtl2 + kCtlIntfActive, 1u << 0);   /* INTF_0 active */
-    wr(kCtl2 + kCtlIntfFlush, 1u << 0);    /* INTF_0 flush */
-    wr(kCtl2 + kCtlFlush, kCtlFlushMask);
-    wr(kCtl2 + kCtlStart, 1u);
+    /* 4. Bind SSPP_DMA2 -> LM_4 DPU_STAGE_0 (mix_ext=2 in CTL_LAYER_EXT2(LM_4)[3:0]),
+     *    set DPU 10.0 active registers (FETCH_PIPE_ACTIVE, PIPE_ACTIVE, LAYER_ACTIVE)
+     *    and flush INTF_0 + PERIPH_0 + LM_4 + DMA2 + CTL_4. */
+    wr(kCtl4 + kCtlTop, kCtlTopDefaultGrp);
+    wr(kCtl4 + kCtlLayer4, kCtlBorderOut);
+    wr(kCtl4 + kCtlLayer4Ext, 0u);
+    wr(kCtl4 + kCtlLayer4Ext2, 2u);            /* SSPP_DMA2 on DPU_STAGE_0 (mix_ext = 2) */
+    wr(kCtl4 + kCtlLayer4Ext3, 0u);
+    wr(kCtl4 + kCtlLayer4Ext4, 0u);
+    wr(kCtl4 + kCtlFetchPipeAct, kFetchBitDma2);
+    wr(kCtl4 + kCtlPipeActive, kFetchBitDma2);
+    wr(kCtl4 + kCtlLayerActive, kLayerBitLm4);
+    wr(kCtl4 + kCtlIntfActive, 1u << 0);       /* INTF_0 active */
+    wr(kCtl4 + kCtlIntfFlush, 1u << 0);        /* INTF_0 flush */
+    wr(kCtl4 + kCtlPeriphFlush, 1u << 0);      /* DP0 peripheral flush (DPU >= 7.0) */
+    wr(kCtl4 + kCtlFlush, kCtlFlushMask);
+    wr(kCtl4 + kCtlStart, 1u);
 
     /* 5. Enable INTF_0 timing engine */
     wr(kIntf0 + kIntfTimingEn, 1u);
@@ -341,9 +391,8 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
 
     if (tb710fu_dpu_set_dp_mirror) tb710fu_dpu_set_dp_mirror(&onLiveFrame);
 
-    printf("TB710FU DP Scanout: INTF_0 active %ux%u <- fb %ux%u (pa=0x%llx fmt=0x%08x hook=%d)\n",
-           hActive, vActive, fbW, fbH, (unsigned long long)fbPhys, srcFmt,
-           tb710fu_dpu_set_dp_mirror ? 1 : 0);
+    printf("TB710FU DP Scanout: CTL_4/LM_4/PP_4/INTF_0 active %ux%u <- fb %ux%u (pa=0x%llx fmt=0x%08x pctl=0x%x)\n",
+           hActive, vActive, fbW, fbH, (unsigned long long)fbPhys, srcFmt, gScanout.panelCtlMask);
     return true;
 }
 

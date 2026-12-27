@@ -496,6 +496,8 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
     memset(gDp.lastTrainSt, 0, sizeof(gDp.lastTrainSt));
     gDp.lastMlReady = 0u;
 
+    /* Clear stale SEND_VIDEO/PUSH_IDLE before reprogramming PHY/mainlink across retries */
+    wr(kLink + kRegStateCtrl, 0u);
     if (!DpPhy::configureLink(linkRateMbps, lanes, reverse)) {
         gDp.lastErr = -101;
         return false;
@@ -508,6 +510,7 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
     wr(kLink + kRegMainlinkCtrl, mlCtrl | 0x02u);
     IODelay(1000);
     wr(kLink + kRegMainlinkCtrl, mlCtrl);
+    IODelay(200);
     wr(kLink + kRegMainlinkCtrl, mlCtrl | 0x01u | 0x02000000u); /* ENABLE | FB_BOUNDARY_SEL */
 
     /* Mainline msm_dp_ctrl_lane_mapping() + msm_dp_ctrl_config_ctrl_link/streams() */
@@ -823,6 +826,10 @@ static void runBringupLocked() {
      *    DP_PHY_PD_CTL back to its powered-down reset default (0x78).
      * 4) Initialize QMP DP PHY (PD_CTL=0x67, BIAS=0x17, AUX_CFG0..9).
      * 5) Reset & enable AUX controller. */
+    if (gDp.scanoutActive) {
+        DpScanout::stop();
+        gDp.scanoutActive = false;
+    }
     if (!DpPhy::enableCoreClocks()) {
         gDp.stage = -2;
         gDp.lastErr = -19;
@@ -952,7 +959,7 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              "phy=(aux=%d pll=%d dp4=%d) auxdbg=(rc=%d int=%x st=%x py=%x pd=%x ov=%x md=%x tc=%x ac=%x ld=%x ca=%x rev=%d) "
              "dpcd=(%02x,%02x,%02x) tr=(r=%u st=%02x.%02x.%02x.%02x.%02x.%02x ml=%x i2=%x) "
              "edid=(ok=%d ext=%d name=%s mode=%ux%u@%u pclk=%ukHz) "
-             "link=(%ux%uMbps sw=%u pre=%u) bist=%d scanout=(en=%d active=%d frames=%u flips=%u errs=%u fb=%ux%u)",
+             "link=(%ux%uMbps sw=%u pre=%u) bist=%d scanout=(en=%d active=%d frames=%u flips=%u errs=%u fb=%ux%u pctl=%x g=%x)",
              gDp.stage, gDp.lastErr, gDp.hwVersion,
              gDp.altNotifyCount, gDp.port, gDp.orientation, gDp.muxCtrl, gDp.svid,
              gDp.pinAssignment, gDp.hpdState, gDp.hpdIrq,
@@ -972,7 +979,8 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              gDp.bistActive ? 1 : 0,
              gDp.scanoutWanted ? 1 : 0, gDp.scanoutActive ? 1 : 0,
              DpScanout::frameCount(), DpScanout::gScanout.liveFlips, DpScanout::gScanout.dma2Errs,
-             DpScanout::gScanout.fbW, DpScanout::gScanout.fbH);
+             DpScanout::gScanout.fbW, DpScanout::gScanout.fbH,
+             DpScanout::gScanout.panelCtlMask, DpScanout::gScanout.ownerGuardMask);
     IOLockUnlock(gDp.lock);
     return sysctl_handle_string(oid, buf, sizeof(buf), req);
 }
