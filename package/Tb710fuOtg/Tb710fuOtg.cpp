@@ -2075,11 +2075,12 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
         return;
     }
     IOLockLock(DpCtrl::gDp.lock);
-    const bool changed = (DpCtrl::gDp.port != port) ||
-                         (DpCtrl::gDp.orientation != orientation) ||
-                         (DpCtrl::gDp.muxCtrl != mux_ctrl) ||
-                         (DpCtrl::gDp.svid != svid) ||
-                         (DpCtrl::gDp.pinAssignment != pin_assignment) ||
+    const bool linkCfgChanged = (DpCtrl::gDp.port != port) ||
+                                (DpCtrl::gDp.orientation != orientation) ||
+                                (DpCtrl::gDp.muxCtrl != mux_ctrl) ||
+                                (DpCtrl::gDp.svid != svid) ||
+                                (DpCtrl::gDp.pinAssignment != pin_assignment);
+    const bool changed = linkCfgChanged ||
                          (DpCtrl::gDp.hpdState != hpd_state) ||
                          (hpd_irq != 0u);
     DpCtrl::gDp.port = port;
@@ -2091,7 +2092,7 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
     DpCtrl::gDp.hpdIrq = hpd_irq;
     DpCtrl::gDp.altNotifyCount++;
     if (changed) {
-        if (hpd_irq != 0u) {
+        if (hpd_irq != 0u || linkCfgChanged) {
             DpCtrl::gDp.retrainReq = true;
         }
         DpCtrl::gDp.workPending = true;

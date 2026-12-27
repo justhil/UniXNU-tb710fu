@@ -1,0 +1,66 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * Public C interface between TB710FU DisplayPort controller (Tb710fuOtg) and
+ * native macOS external framebuffer driver (Tb710fuExternalDisplay).
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define TB710FU_DP_MAX_MODES 16u
+
+typedef struct Tb710fuDpTiming {
+    uint32_t pixel_clock_khz;
+    uint16_t h_active;
+    uint16_t h_blank;
+    uint16_t h_front_porch;
+    uint16_t h_sync_width;
+    uint16_t v_active;
+    uint16_t v_blank;
+    uint16_t v_front_porch;
+    uint16_t v_sync_width;
+    uint16_t refresh_hz;
+    uint8_t  h_sync_neg;
+    uint8_t  v_sync_neg;
+    uint8_t  preferred;
+    uint8_t  pad;
+} Tb710fuDpTiming;
+
+typedef void (*Tb710fuDpHotplugCb)(bool plug, void *ctx);
+typedef void (*Tb710fuDpRefFn)(void *ctx);
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void     tb710fu_dp_set_hotplug_cb(Tb710fuDpHotplugCb cb, void *ctx,
+                                   Tb710fuDpRefFn retain_fn, Tb710fuDpRefFn release_fn);
+void     tb710fu_dp_clear_hotplug_cb(void *ctx);
+uint64_t tb710fu_dp_hotplug_token(void *ctx, bool plug);
+bool     tb710fu_dp_hotplug_token_current(void *ctx, uint64_t token);
+bool     tb710fu_dp_is_connected(void);
+uint32_t tb710fu_dp_max_pclk_khz(void);
+unsigned tb710fu_dp_get_modes(Tb710fuDpTiming *out, unsigned cap);
+bool     tb710fu_dp_get_active_mode(Tb710fuDpTiming *out);
+unsigned tb710fu_dp_get_edid(uint8_t *out, unsigned cap);
+void     tb710fu_dp_get_identity(char mfg[4], uint16_t *product_id,
+                                 uint8_t *width_cm, uint8_t *height_cm, char name[16]);
+
+bool     tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
+                              uint32_t stride, bool solid_black);
+bool     tb710fu_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
+                             bool solid_black);
+bool     tb710fu_dp_dpu_stop(void);
+bool     tb710fu_dp_dpu_is_active(void);
+bool     tb710fu_dp_dpu_flush_pending(void);
+uint32_t tb710fu_dp_dpu_frame_count(void);
+bool     tb710fu_dp_set_sink_power(bool on);
+
+void     tb710fu_ext_vblank_register(void (*cb)(uint64_t absTime, uint64_t contTime, void *ctx), void *ctx);
+void     tb710fu_ext_vblank_enable(bool on);
+uint32_t tb710fu_ext_vblank_count(void);
+void     tb710fu_ext_display_stats(uint32_t out[12]);
+
+#ifdef __cplusplus
+}
+#endif

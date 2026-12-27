@@ -381,6 +381,15 @@ diagnostic = true
 description = "Send NT36532 HFP-DFPS B2/B3 refresh DCS commands in LP mode (1) instead of HS mode (0)."
 
 [[bootarg]]
+name = "tb710fu-dp-disable"
+type = "u32"
+default = "0"
+driver = "GopDisplayStart.cpp"
+layer = "L1.5"
+diagnostic = true
+description = "Disable native external DisplayPort/HDMI framebuffer registration under /arm-io/dispext0."
+
+[[bootarg]]
 name = "tb710fu-watchdog"
 type = "u32"
 default = "0"

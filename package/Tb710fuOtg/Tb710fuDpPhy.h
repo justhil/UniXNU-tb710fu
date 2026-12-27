@@ -25,8 +25,14 @@ constexpr uint32_t kOffDpPhy = 0x2a00u;
 constexpr uint32_t kComPhyModeCtrl = 0x00u;
 constexpr uint32_t kComSwReset = 0x04u;
 constexpr uint32_t kComPowerDownCtrl = 0x08u;
+constexpr uint32_t kComSwiCtrl = 0x0cu;
 constexpr uint32_t kComTypecCtrl = 0x10u;
 constexpr uint32_t kComResetOvrdCtrl = 0x1cu;
+
+/* USB3 PCS registers inside QMP combo PHY (quiesced only when claiming 4-lane DP-only) */
+constexpr uint32_t kOffUsb3PcsReset = 0x1200u + 0x000u;
+constexpr uint32_t kOffUsb3PcsPower = 0x1200u + 0x004u;
+constexpr uint32_t kOffUsb3PcsStart = 0x1200u + 0x008u;
 
 /* DP PHY registers (relative to kOffDpPhy) */
 constexpr uint32_t kPhyCfg = 0x010u;
@@ -47,6 +53,7 @@ constexpr uint32_t kPhyAuxIntMask = 0x054u;
 constexpr uint32_t kPhyVcoDiv = 0x070u;
 constexpr uint32_t kPhyTx0Tx1LaneCtl = 0x078u;
 constexpr uint32_t kPhyTx2Tx3LaneCtl = 0x09cu;
+constexpr uint32_t kPhySpare0 = 0x0c8u; /* dp_catalog_ctrl_phy_lane_cfg_v420 */
 constexpr uint32_t kPhyStatus = 0x0e4u;
 
 /* QSERDES V6 COM (relative to kOffSerdes) */
@@ -265,13 +272,23 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
     constexpr uint32_t kRstAll  = 0x3fu;
 
     if (Usb3Phy::state.ready && !dpOnly4Lane) {
-        /* Combo dock: keep live USB3 PCS untouched; only bring DP mode up. */
+        /* Combo dock (2-lane DP + USB3): keep live USB3 PCS untouched; only bring DP mode up. */
         wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, rd(gPhy.qmp, kOffCom + kComPowerDownCtrl) | 0x01u);
+        wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
         wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, 0x03u); /* USB3_MODE | DP_MODE */
+        wr(gPhy.qmp, kOffCom + kComSwiCtrl, rd(gPhy.qmp, kOffCom + kComSwiCtrl) & ~0x03u);
         const uint32_t ovrd = rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl);
         wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, ovrd & ~kRstDp);
         IODelay(10);
     } else {
+        /* If USB3 PHY was started earlier (e.g. host role arrived before Pin C/E 4-lane C2DP
+         * AltMode), quiesce USB3 PCS cleanly before claiming all 4 SuperSpeed lanes for DP. */
+        if (Usb3Phy::state.ready && dpOnly4Lane) {
+            wr(gPhy.qmp, kOffUsb3PcsReset, rd(gPhy.qmp, kOffUsb3PcsReset) | 1u);
+            wr(gPhy.qmp, kOffUsb3PcsStart, rd(gPhy.qmp, kOffUsb3PcsStart) & ~3u);
+            wr(gPhy.qmp, kOffUsb3PcsPower, rd(gPhy.qmp, kOffUsb3PcsPower) & ~1u);
+            IODelay(20);
+        }
         /* Override HW resets via *_MUX bits before changing mode/orientation. */
         wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, 0x01u);
         wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, kRstAll);
@@ -279,6 +296,7 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
         wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
         /* PHY_MODE_CTRL: 0x02 = DP-only (4-lane), 0x03 = USB3+DP combo (2-lane) */
         wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, dpOnly4Lane ? 0x02u : 0x03u);
+        wr(gPhy.qmp, kOffCom + kComSwiCtrl, rd(gPhy.qmp, kOffCom + kComSwiCtrl) & ~0x03u);
         /* Release DP reset (and USB3 if combo); keep USB3 held in reset for DP-only. */
         wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, dpOnly4Lane ? (kRstAll & ~kRstDp) : (kRstAll & ~(kRstDp | kRstUsb3)));
         wr(gPhy.qmp, kOffCom + kComSwReset, 0x01u);
@@ -344,36 +362,41 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     default: return false;
     }
 
-    /* Disable link clocks before reprogramming PLL on rate-downshift retries */
+    /* Disable pixel & link clocks before reprogramming PLL on rate-downshift retries */
+    wr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr, rd(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr) & ~1u);
     wr(gPhy.dispCc, kDispCcDptx0LinkCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkCbcr) & ~1u);
     wr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr) & ~1u);
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x00u);
 
-    writeTbl(gPhy.qmp, kOffSerdes, kSerdesCommon, sizeof(kSerdesCommon) / sizeof(kSerdesCommon[0]));
-    writeTbl(gPhy.qmp, kOffSerdes, rateTbl, rateLen);
-    writeTbl(gPhy.qmp, kOffTxa, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
-    writeTbl(gPhy.qmp, kOffTxb, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
+    /* dp_catalog_ctrl_phy_lane_cfg_v420: required on SM8650 QMP v6 for 4-lane & orientation muxing */
+    wr(gPhy.qmp, kOffDpPhy + kPhySpare0, (reverse ? 0x20u : 0x10u) | (lanes & 0x0fu));
 
-    /* Default swing/pre-emphasis before PLL lock */
-    wr(gPhy.qmp, kOffTxa + kTxDrvLvl, 0x27u);
-    wr(gPhy.qmp, kOffTxb + kTxDrvLvl, 0x27u);
-    wr(gPhy.qmp, kOffTxa + kTxEmpPost1Lvl, 0x20u);
-    wr(gPhy.qmp, kOffTxb + kTxEmpPost1Lvl, 0x20u);
-
-    /* qmp_v456_configure_dp_phy + qmp_combo_configure_dp_mode (phy-qcom-qmp-dp-phy.h):
+    /* Configure DP PHY lane power first (exact SM8650 4nm-v1.1 order):
      * PWRDN(0x01) | AUX(0x04) | PLL(0x20) | CLAMP(0x40) = 0x65; LANE_0_1=0x08, LANE_2_3=0x10 */
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg1, 0x0fu);
     uint32_t pdCtl = 0x01u | 0x04u | 0x20u | 0x40u;
     if (lanes == 4u || reverse) pdCtl |= 0x08u; /* DP_PHY_PD_CTL_LANE_0_1_PWRDN */
     if (lanes == 4u || !reverse) pdCtl |= 0x10u; /* DP_PHY_PD_CTL_LANE_2_3_PWRDN */
     wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, pdCtl);
-    wr(gPhy.qmp, kOffDpPhy + kPhyMode, reverse ? 0x4cu : 0x5cu);
 
+    writeTbl(gPhy.qmp, kOffSerdes, kSerdesCommon, sizeof(kSerdesCommon) / sizeof(kSerdesCommon[0]));
+    writeTbl(gPhy.qmp, kOffSerdes, rateTbl, rateLen);
+
+    wr(gPhy.qmp, kOffDpPhy + kPhyVcoDiv, vcoDiv);
+    wr(gPhy.qmp, kOffDpPhy + kPhyMode, reverse ? 0x4cu : 0x5cu);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg1, 0x13u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg2, 0xa4u);
     wr(gPhy.qmp, kOffDpPhy + kPhyTx0Tx1LaneCtl, 0x05u);
+    writeTbl(gPhy.qmp, kOffTxa, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
     wr(gPhy.qmp, kOffDpPhy + kPhyTx2Tx3LaneCtl, 0x05u);
+    writeTbl(gPhy.qmp, kOffTxb, kTxCommon, sizeof(kTxCommon) / sizeof(kTxCommon[0]));
     wr(gPhy.qmp, kOffDpPhy + kPhyVcoDiv, vcoDiv);
+
+    /* Default swing/pre-emphasis before PLL lock */
+    wr(gPhy.qmp, kOffTxa + kTxDrvLvl, 0x2au);
+    wr(gPhy.qmp, kOffTxb + kTxDrvLvl, 0x2au);
+    wr(gPhy.qmp, kOffTxa + kTxEmpPost1Lvl, 0x20u);
+    wr(gPhy.qmp, kOffTxb + kTxEmpPost1Lvl, 0x20u);
 
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x01u);
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x05u);
@@ -447,45 +470,77 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     return true;
 }
 
-static uint32_t gcdU32(uint32_t a, uint32_t b) {
-    while (b) {
-        const uint32_t t = a % b;
-        a = b;
-        b = t;
+static void rationalBestApprox(uint64_t num, uint64_t den, uint64_t maxNum, uint64_t maxDen,
+                               uint64_t *bestNum, uint64_t *bestDen) {
+    uint64_t n0 = 0, d0 = 1, n1 = 1, d1 = 0;
+    uint64_t n = num, d = den;
+    while (d != 0) {
+        const uint64_t a = n / d;
+        const uint64_t r = n % d;
+        const uint64_t n2 = n0 + a * n1;
+        const uint64_t d2 = d0 + a * d1;
+        if (n2 > maxNum || d2 > maxDen) {
+            uint64_t k = 0;
+            if (n1 && d1) {
+                const uint64_t kn = (maxNum - n0) / n1;
+                const uint64_t kd = (maxDen - d0) / d1;
+                k = kn < kd ? kn : kd;
+            }
+            if (k > 0) {
+                const uint64_t nc = n0 + k * n1;
+                const uint64_t dc = d0 + k * d1;
+                if (2 * k > a || (2 * k == a && d0 * num > n0 * den)) {
+                    n1 = nc;
+                    d1 = dc;
+                }
+            }
+            break;
+        }
+        n0 = n1; d0 = d1;
+        n1 = n2; d1 = d2;
+        n = d; d = r;
     }
-    return a ? a : 1u;
+    *bestNum = n1 ? n1 : 1;
+    *bestDen = d1 ? d1 : 1;
 }
 
 static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps,
                                 uint32_t *outM = nullptr, uint32_t *outN = nullptr) {
     if (!gPhy.mapped || !gPhy.pllReady || !pixelKhz) return false;
     /* VCO_DIV output frequency in kHz:
-     * RBR 1620 -> /2 = 810000 kHz, HBR 2700 -> /2 = 1350000 kHz,
-     * HBR2 5400 -> /4 = 1350000 kHz, HBR3 8100 -> /6 = 1350000 kHz */
+     * RBR 1620 -> /2 = 810000 kHz, HBR/HBR2/HBR3 -> 1350000 kHz.
+     * Caller passes pixel_clock_khz / 2 for SM8650 widebus (2 px/clk). */
     const uint32_t parentKhz = (linkRateMbps == 1620u) ? 810000u : 1350000u;
-    /* Exact GCD-reduced M/N for DISP_CC_MDSS_DPTX0_PIXEL0_CLK_SRC (matches Linux clk-rcg2.c
-     * and dp_ctrl.c:msm_dp_ctrl_config_msa() so MVID/NVID phase-locks to the pixel clock). */
-    const uint32_t g = gcdU32(pixelKhz, parentKhz);
-    uint32_t m = pixelKhz / g;
-    uint32_t n = parentKhz / g;
-    while (n > 65535u) {
-        m >>= 1;
-        n >>= 1;
+    uint64_t m = 1, n = 1;
+    rationalBestApprox(pixelKhz, parentKhz, 0xffffu, 0xffffu, &m, &n);
+    if (m > n) m = n;
+    uint32_t cfg = (2u << 8) | 0u; /* src_sel = 2 (VCO_DIV_CLK), hid_div = 0 (/1) */
+    if (m != n) {
+        cfg |= (2u << 12); /* DUAL_EDGE MND mode */
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0M, (uint32_t)(m & 0xffffu));
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0N, (uint32_t)((~(n - m)) & 0xffffu));
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0D, (uint32_t)((~n) & 0xffffu));
+    } else {
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0M, 0u);
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0N, 0u);
+        wr(gPhy.dispCc, kDispCcDptx0Pixel0D, 0u);
     }
-    if (m == 0u) m = 1u;
-    if (n <= m) n = m + 1u;
-    wr(gPhy.dispCc, kDispCcDptx0Pixel0M, m & 0xffffu);
-    wr(gPhy.dispCc, kDispCcDptx0Pixel0N, (~(n - m)) & 0xffffu);
-    wr(gPhy.dispCc, kDispCcDptx0Pixel0D, (~n) & 0xffffu);
-    /* src_sel = 2 (bits 10:8), mode = 2 (dual-edge MND, bits 13:12), hid_div = 1 (bits 4:0) */
-    const uint32_t cfg = (2u << 12) | (2u << 8) | 1u;
     if (!updateRcgr(gPhy.dispCc, kDispCcDptx0Pixel0CmdRcgr, kDispCcDptx0Pixel0CfgRcgr, cfg)) {
         return false;
     }
     if (!enableCbcr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr)) return false;
-    if (outM) *outM = m;
-    if (outN) *outN = n;
+    if (outM) *outM = (uint32_t)m;
+    if (outN) *outN = (uint32_t)n;
     return true;
+}
+
+static void disableLinkClocks() {
+    if (!gPhy.mapped) return;
+    wr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr, rd(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr) & ~1u);
+    (void)updateRcgr(gPhy.dispCc, kDispCcDptx0Pixel0CmdRcgr, kDispCcDptx0Pixel0CfgRcgr, 0u);
+    wr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr) & ~1u);
+    wr(gPhy.dispCc, kDispCcDptx0LinkCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkCbcr) & ~1u);
+    (void)updateRcgr(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr, kDispCcDptx0LinkCfgRcgr, 0u);
 }
 
 static void readAuxDbg(uint32_t *pd, uint32_t *ov, uint32_t *md,
@@ -524,19 +579,26 @@ static void readClockDbg(uint32_t out[12]) {
     out[11] = rd(gPhy.dispCc, kDispCcDptx0AuxCbcr);
 }
 
-static void powerOff() {
+static void powerOff(bool keepAux = false) {
     if (gPhy.mapped) {
-        wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x00u);
-        if (!Usb3Phy::state.ready) {
-            wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, 0x01u); /* back to USB3-only default */
-        } else {
-            wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl,
-               rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl) | 0x03u); /* hold DP in reset, keep USB3 live */
+        disableLinkClocks();
+        wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x00u);
+        IODelay(100);
+        wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, keepAux ? 0x67u : 0x02u);
+        if (!keepAux) {
+            if (!Usb3Phy::state.ready) {
+                wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, 0x01u); /* back to USB3-only default */
+            } else {
+                wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl,
+                   rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl) | 0x03u); /* hold DP in reset, keep USB3 live */
+            }
         }
     }
     gPhy.pllReady = false;
-    gPhy.auxReady = false;
-    gPhy.dpOnly4Lane = false;
+    if (!keepAux) {
+        gPhy.auxReady = false;
+        gPhy.dpOnly4Lane = false;
+    }
     gPhy.linkRateMbps = 0;
     gPhy.lanes = 0;
 }

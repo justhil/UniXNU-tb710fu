@@ -1,0 +1,1581 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * TB710FU (SM8650) Native macOS 27.3 External DisplayPort/HDMI Display Driver
+ *
+ * Registers a second genuine IOMobileFramebufferLegacy service under /arm-io/dispext0
+ * with isMainDisplay() == false so WindowServer / CoreDisplay treats the external
+ * USB-C DP / HDMI monitor as an independent native macOS display (extended desktop
+ * or mirror, real EDID monitor name & modes, live resolution/refresh switching).
+ *
+ * Hardware ownership (strictly disjoint from the 4-pipe internal panel):
+ *   - DPU 10.0: CTL_4 + DMA4(/DMA5) + LM_4(/LM_5) + PP_4(/PP_5) + MERGE_3D_2 + INTF_0
+ *   - DPU SMMU: slots 8..10 (zero-copy direct BGRA scanout), slot 11 (scratch / RGhA)
+ *   - VSync IRQ: MDSS SPI 83 bit 25 (INTF_0 VSYNC), dispatched by GopDisplaySupport
+ *   - Runtime vtable adoption: native_tb710fu_ext_adopt() merges 28 owned legacy slots
+ *     + 6 IOService slots with the live 26C5035r IOMobileFramebufferLegacy vtable.
+ */
+
+#include "NativeLegacyRequest.h"
+#include "OriginalLegacyFramebufferABI.h"
+#include "NativeHalfCodes.h"
+#include "Tb710fuDpApi.h"
+
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/IOPMpowerState.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <libkern/OSKextLib.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSharedPtr.h>
+#include <libkern/c++/OSString.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+#include <string.h>
+
+extern "C" {
+void clean_dcache64(addr64_t addr, unsigned count, int phys);
+void flush_dcache64(addr64_t addr, unsigned count, int phys);
+uint64_t mach_continuous_time(void);
+
+const OSMetaClass *native_tb710fu_legacy_parent(void);
+void native_tb710fu_ext_adopt(void *object);
+
+IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surface);
+uint64_t native_legacy_surface_width(OSObject *surface);
+uint64_t native_legacy_surface_height(OSObject *surface);
+uint64_t native_legacy_surface_stride(OSObject *surface);
+uint64_t native_legacy_surface_allocation(OSObject *surface);
+uint32_t native_legacy_surface_format(OSObject *surface);
+uint32_t native_legacy_surface_planes(OSObject *surface);
+OSObject *native_legacy_default_surface_create(OSObject *root, uint32_t width, uint32_t height);
+
+void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime, uint64_t interval);
+bool native_legacy_set_refresh_properties(void *display);
+void native_legacy_swap_info_dispatch(void *display, void *blob);
+void native_legacy_hotplug_notify(void *display, uint64_t state);
+
+OSObject *native_legacy_ioav_timing(const void *data, uint32_t standardType, uint32_t timingStandard);
+void native_legacy_ioav_timing_colors(OSObject *timing, OSArray *colors);
+OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t depth, uint32_t encoding,
+                                   uint32_t range, uint32_t eotf, uint32_t colorimetry,
+                                   bool wide, const OSDictionary *primaries, const OSDictionary *gamma,
+                                   const OSDictionary *matrix, const OSSet *capabilities);
+
+uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
+extern volatile uint32_t native_ufs_dpu_state;
+bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
+
+IOService *tb710fu_external_display_allocate(void);
+void tb710fu_ext_display_stats(uint32_t out[12]);
+}
+
+namespace {
+
+constexpr unsigned kExtSmmuSlotBase       = 8u;    /* slots 8..10: zero-copy direct BGRA scanout */
+constexpr unsigned kExtDirectSlots        = 3u;
+constexpr unsigned kExtScratchSlot        = 11u;   /* slot 11: solid black / RGhA -> BGRA scratch */
+constexpr unsigned kExtMaxPages           = 8192u; /* 32 MiB per SMMU slot (>= 3840x2160x4) */
+constexpr unsigned kExtColorID            = 0x2000u;
+constexpr unsigned kExtTimingBase         = 0x2001u;
+constexpr unsigned kIOAVElementID         = 16u;
+constexpr unsigned kIOAVElementScore      = 24u;
+constexpr size_t   kMacApiPowerOff        = 0x8cu;
+constexpr size_t   kRelbufClientsOffset   = 0x2098u;
+constexpr size_t   kControllerPowerOffset = 0x21d4u;
+constexpr size_t   kPanelPowerOffset      = 0x21d8u;
+constexpr unsigned kSwapInfoRing          = 16u;
+constexpr uint32_t kFormatBGRA            = 0x42475241u;
+constexpr uint32_t kFormatBGRAWide        = 0x26424741u; /* '&BGA' */
+constexpr uint32_t kFormatRGhA            = 0x52476841u;
+
+struct ExtAsyncHelper : public IOUserClient {
+    static IOReturn sendAsync(io_user_reference_t *reference, IOReturn result,
+                              io_user_reference_t *args, UInt32 count, IOOptionBits options) {
+        return IOUserClient::sendAsyncResult64WithOptions(reference, result, args, count, options);
+    }
+};
+
+struct IOAVTimingData {
+    uint32_t fixed0[5];
+    uint32_t clockHz;
+    uint32_t hTotal;
+    uint32_t hActive;
+    uint32_t hBlank;
+    uint32_t hFrontPorch;
+    uint32_t hSyncWidth;
+    uint32_t hPolarity;
+    uint32_t vTotal;
+    uint32_t vActive;
+    uint32_t vBlank;
+    uint32_t vFrontPorch;
+    uint32_t vSyncWidth;
+    uint32_t vPolarity;
+    uint32_t fixed1[2];
+};
+static_assert(sizeof(IOAVTimingData) == 80, "IOAVVideoTimingElement data size");
+
+struct ExtSwapInfo {
+    uint32_t swapID;
+    uint32_t pad;
+    uint64_t words[5];
+};
+static_assert(sizeof(ExtSwapInfo) == 48, "IOMobileFramebufferLegacy::SwapInfoBlob");
+
+static OSDictionary *makePoint(uint32_t x, uint32_t y) {
+    OSDictionary *d = OSDictionary::withCapacity(2);
+    OSNumber *nx = OSNumber::withNumber(x, 32);
+    OSNumber *ny = OSNumber::withNumber(y, 32);
+    if (!d || !nx || !ny || !d->setObject("X", nx) || !d->setObject("Y", ny)) {
+        OSSafeReleaseNULL(d);
+    }
+    OSSafeReleaseNULL(nx);
+    OSSafeReleaseNULL(ny);
+    return d;
+}
+
+static bool putNum(OSDictionary *dict, const char *key, uint64_t val, unsigned bits = 32u) {
+    OSNumber *n = OSNumber::withNumber(val, bits);
+    if (!n) return false;
+    const bool ok = dict->setObject(key, n);
+    n->release();
+    return ok;
+}
+
+static bool putStr(OSDictionary *dict, const char *key, const char *str) {
+    OSString *s = OSString::withCString(str);
+    if (!s) return false;
+    const bool ok = dict->setObject(key, s);
+    s->release();
+    return ok;
+}
+
+static uint32_t eisaMfgId(const char mfg[4]) {
+    if (!mfg[0] || !mfg[1] || !mfg[2]) return 0x1149u; /* fallback "DPX" */
+    const uint32_t c0 = static_cast<uint32_t>((mfg[0] - 'A' + 1) & 0x1f);
+    const uint32_t c1 = static_cast<uint32_t>((mfg[1] - 'A' + 1) & 0x1f);
+    const uint32_t c2 = static_cast<uint32_t>((mfg[2] - 'A' + 1) & 0x1f);
+    return (c0 << 10) | (c1 << 5) | c2;
+}
+
+static OSData *buildSyntheticEdid(const Tb710fuDpTiming &m, const char mfg[4],
+                                  uint16_t productId, uint8_t wCm, uint8_t hCm,
+                                  const char name[16]) {
+    uint8_t e[128] = {};
+    e[1] = e[2] = e[3] = e[4] = e[5] = e[6] = 0xffu;
+    const uint32_t id = eisaMfgId(mfg);
+    e[8] = static_cast<uint8_t>((id >> 8) & 0xffu);
+    e[9] = static_cast<uint8_t>(id & 0xffu);
+    e[10] = static_cast<uint8_t>(productId & 0xffu);
+    e[11] = static_cast<uint8_t>((productId >> 8) & 0xffu);
+    e[16] = 1u;
+    e[17] = 36u; /* year 2026 */
+    e[18] = 1u;
+    e[19] = 4u;  /* EDID 1.4 */
+    e[20] = 0xa5u; /* digital 8bpc DisplayPort */
+    e[21] = wCm ? wCm : 60u;
+    e[22] = hCm ? hCm : 34u;
+    e[23] = 120u; /* gamma 2.2 */
+    e[24] = 0x06u;
+    e[25] = 0xeeu; e[26] = 0x91u; e[27] = 0xa3u; e[28] = 0x54u; e[29] = 0x4cu;
+    e[30] = 0x99u; e[31] = 0x26u; e[32] = 0x0fu; e[33] = 0x50u; e[34] = 0x54u;
+    const uint32_t pclk10k = m.pixel_clock_khz / 10u;
+    e[54] = static_cast<uint8_t>(pclk10k & 0xffu);
+    e[55] = static_cast<uint8_t>((pclk10k >> 8) & 0xffu);
+    e[56] = static_cast<uint8_t>(m.h_active & 0xffu);
+    e[57] = static_cast<uint8_t>(m.h_blank & 0xffu);
+    e[58] = static_cast<uint8_t>(((m.h_active >> 4) & 0xf0u) | ((m.h_blank >> 8) & 0x0fu));
+    e[59] = static_cast<uint8_t>(m.v_active & 0xffu);
+    e[60] = static_cast<uint8_t>(m.v_blank & 0xffu);
+    e[61] = static_cast<uint8_t>(((m.v_active >> 4) & 0xf0u) | ((m.v_blank >> 8) & 0x0fu));
+    e[62] = static_cast<uint8_t>(m.h_front_porch & 0xffu);
+    e[63] = static_cast<uint8_t>(m.h_sync_width & 0xffu);
+    e[64] = static_cast<uint8_t>(((m.v_front_porch & 0x0fu) << 4) | (m.v_sync_width & 0x0fu));
+    e[65] = static_cast<uint8_t>(((m.h_front_porch >> 2) & 0xc0u) |
+                                 ((m.h_sync_width >> 4) & 0x30u) |
+                                 ((m.v_front_porch >> 2) & 0x0cu) |
+                                 ((m.v_sync_width >> 4) & 0x03u));
+    const uint32_t wMm = (wCm ? wCm : 60u) * 10u;
+    const uint32_t hMm = (hCm ? hCm : 34u) * 10u;
+    e[66] = static_cast<uint8_t>(wMm & 0xffu);
+    e[67] = static_cast<uint8_t>(hMm & 0xffu);
+    e[68] = static_cast<uint8_t>(((wMm >> 4) & 0xf0u) | ((hMm >> 8) & 0x0fu));
+    e[71] = static_cast<uint8_t>(0x18u | (m.v_sync_neg ? 0u : 0x04u) | (m.h_sync_neg ? 0u : 0x02u));
+    e[75] = 0xfcu;
+    const char *label = (name && name[0]) ? name : "External DP";
+    size_t len = strlen(label);
+    if (len > 13u) len = 13u;
+    memcpy(e + 77, label, len);
+    if (len < 13u) {
+        e[77 + len] = '\n';
+        for (size_t i = len + 1u; i < 13u; ++i) e[77 + i] = ' ';
+    }
+    e[93] = 0x10u;
+    e[111] = 0x10u;
+    uint8_t sum = 0u;
+    for (int i = 0; i < 127; ++i) sum = static_cast<uint8_t>(sum + e[i]);
+    e[127] = static_cast<uint8_t>(256u - sum);
+    return OSData::withBytes(e, sizeof(e));
+}
+
+static uint8_t *extHalfTable() {
+    static uint8_t *table = nullptr;
+    if (table) return table;
+    auto *made = static_cast<uint8_t *>(IOMalloc(32768));
+    if (!made) return nullptr;
+    const uint16_t *thresholds = native_half::kLinear;
+    unsigned code = 0u;
+    for (unsigned bits = 0u; bits < 32768u; ++bits) {
+        while (code < 255u && bits >= thresholds[code]) ++code;
+        made[bits] = (bits >= 0x7c00u) ? ((bits == 0x7c00u) ? 255u : 0u) : static_cast<uint8_t>(code);
+    }
+    if (!__sync_bool_compare_and_swap(&table, static_cast<uint8_t *>(nullptr), made)) {
+        IOFree(made, 32768);
+    }
+    return table;
+}
+
+static bool convertRghaToBgra(void *dst, uint64_t dstLen, uint64_t dstStride,
+                              const void *src, uint64_t srcLen, uint64_t srcStride,
+                              uint32_t width, uint32_t height) {
+    const uint8_t *tbl = extHalfTable();
+    if (!tbl || !dst || !src || !width || !height) return false;
+    if (dstStride < static_cast<uint64_t>(width) * 4u || srcStride < static_cast<uint64_t>(width) * 8u) return false;
+    if (dstStride * (height - 1u) + static_cast<uint64_t>(width) * 4u > dstLen) return false;
+    if (srcStride * (height - 1u) + static_cast<uint64_t>(width) * 8u > srcLen) return false;
+    for (uint32_t y = 0; y < height; ++y) {
+        const auto *in = reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src) + srcStride * y);
+        auto *out = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(dst) + dstStride * y);
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint64_t p = in[x];
+            const uint32_t r = static_cast<uint32_t>(p) & 0xffffu;
+            const uint32_t g = static_cast<uint32_t>(p >> 16) & 0xffffu;
+            const uint32_t b = static_cast<uint32_t>(p >> 32) & 0xffffu;
+            const uint32_t rv = (r & 0x8000u) ? 0u : tbl[r];
+            const uint32_t gv = (g & 0x8000u) ? 0u : tbl[g];
+            const uint32_t bv = (b & 0x8000u) ? 0u : tbl[b];
+            out[x] = 0xff000000u | (rv << 16) | (gv << 8) | bv;
+        }
+    }
+    return true;
+}
+
+static void cleanPhysPages(const uint64_t *pages, unsigned count) {
+    if (!pages || !count) return;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i = 0; i < count; ++i) {
+        const uint64_t pa = pages[i] & ~0xfffull;
+        if (pa) clean_dcache64(static_cast<addr64_t>(pa), 4096u, 1);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+volatile uint32_t gExtStats[12];
+
+struct ExtDirectSlot {
+    OSObject *surface;
+    IOMemoryDescriptor *memory;
+    uint32_t iova;
+    uint64_t used;
+    bool uncached;
+};
+
+} // namespace
+
+class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
+    OSDeclareDefaultStructors(Tb710fuExternalDisplay)
+
+    /* IOKit objects are zero-initialized; keep all members POD-zero-safe */
+    IOInterruptEventSource *vsyncSource;
+    IOTimerEventSource *fallbackVsyncTimer;
+    IOTimerEventSource *latchTimer;
+    IOTimerEventSource *reannounceTimer;
+    thread_call_t childNubCall;
+
+    IOService *childDisplay;
+    OSObject *defaultSurface;
+    IOBufferMemoryDescriptor *scratchBuf;
+    uint32_t scratchIova;
+    uint32_t scratchStride;
+    uint64_t scratchBytes;
+    uint64_t *pageList;
+
+    ExtDirectSlot directSlots[kExtDirectSlots];
+    uint64_t directClock;
+    int shownSlot;
+    int pendingSlot;
+
+    Tb710fuDpTiming modes[TB710FU_DP_MAX_MODES];
+    unsigned modeCount;
+    unsigned activeModeIdx;
+    Tb710fuDpTiming activeMode;
+    uint32_t activeColorID;
+    uint32_t activeTimingID;
+    uint32_t activeWidth;
+    uint32_t activeHeight;
+    uint32_t vsyncHz;
+    uint64_t vsyncInterval;
+    uint32_t colorRemapMode;
+
+    ExtSwapInfo swapInfo[kSwapInfoRing];
+    unsigned swapInfoRead;
+    unsigned swapInfoWrite;
+
+    bool logicalPM;
+    bool hardwareStarted;
+    bool connected;
+    bool powered;
+    bool stopping;
+    bool swapInFlight;
+    bool pendingHasFence;
+    uint32_t pendingFenceTarget;
+    uint32_t pendingFrameAtFlip;
+    uint64_t pendingStartAbs;
+    uint32_t reannounceTries;
+
+    volatile uint64_t irqLastAbs;
+    volatile uint64_t irqLastCont;
+    volatile uint32_t irqSeq;
+    uint32_t handledIrqSeq;
+    uint64_t lastVsyncSent;
+
+    static void extVblankIrqCallback(uint64_t absTime, uint64_t contTime, void *ctx) {
+        auto *self = static_cast<Tb710fuExternalDisplay *>(ctx);
+        if (!self || __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) return;
+        __atomic_store_n(&self->irqLastAbs, absTime, __ATOMIC_RELAXED);
+        __atomic_store_n(&self->irqLastCont, contTime, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&self->irqSeq, 1u, __ATOMIC_RELEASE);
+        if (self->vsyncSource) self->vsyncSource->interruptOccurred(nullptr, self, 0);
+    }
+
+    static void dpHotplugStatic(bool plug, void *ctx) {
+        auto *self = static_cast<Tb710fuExternalDisplay *>(ctx);
+        if (!self || __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) return;
+        const uint64_t token = tb710fu_dp_hotplug_token(ctx, plug);
+        IOWorkLoop *loop = self->getWorkLoop();
+        if (!loop) return;
+        loop->runAction([](OSObject *owner, void *a0, void *a1, void *, void *) -> IOReturn {
+            static_cast<Tb710fuExternalDisplay *>(owner)->handleHotplugOnGate(
+                a0 != nullptr, reinterpret_cast<uint64_t>(a1));
+            return kIOReturnSuccess;
+        }, self, reinterpret_cast<void *>(plug ? 1ull : 0ull), reinterpret_cast<void *>(token));
+    }
+
+    static void dpRetainStatic(void *ctx) {
+        if (ctx) static_cast<Tb710fuExternalDisplay *>(ctx)->retain();
+    }
+
+    static void dpReleaseStatic(void *ctx) {
+        if (ctx) static_cast<Tb710fuExternalDisplay *>(ctx)->release();
+    }
+
+    static void childNubWorker(thread_call_param_t p0, thread_call_param_t p1) {
+        auto *self = static_cast<Tb710fuExternalDisplay *>(p0);
+        auto *nub = static_cast<IOService *>(p1);
+        if (self && nub) {
+            if (!__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) && nub->attach(self)) {
+                nub->registerService();
+            }
+        }
+        if (nub) nub->release();
+        if (self) self->release();
+    }
+
+    void setPowerWords(uint32_t on) {
+        auto *obj = reinterpret_cast<unsigned char *>(this);
+        memcpy(obj + kControllerPowerOffset, &on, sizeof(on));
+        memcpy(obj + kPanelPowerOffset, &on, sizeof(on));
+    }
+
+    void announcePowered(bool on = true) {
+        const uint32_t v = on ? 1u : 0u;
+        setPowerWords(v);
+        OriginalLegacyStateRequest req = {0u, v, 0u, v, 1u, {}};
+        (void)applyStateRequest(&req, false);
+    }
+
+    void publishOneLayer() {
+        OSDictionary *layers = OSDictionary::withCapacity(1);
+        if (layers && putNum(layers, "MaxNumLayers", 1u)) {
+            setProperty("IOMFBNumLayers", layers);
+        }
+        OSSafeReleaseNULL(layers);
+    }
+
+    void publishBaselineLimits() {
+        OSDictionary *transport = OSDictionary::withCapacity(2);
+        OSDictionary *source = OSDictionary::withCapacity(8);
+        OSDictionary *scaling = OSDictionary::withCapacity(2);
+        if (transport && putStr(transport, "Upstream", "DisplayPort") && putStr(transport, "Downstream", "DisplayPort")) {
+            setProperty("Transport", transport);
+        }
+        if (source &&
+            putNum(source, "MaxSrcBufferWidth", 16384u) &&
+            putNum(source, "MaxSrcBufferHeight", 16384u) &&
+            putNum(source, "MaxSrcRectWidth", 8192u) &&
+            putNum(source, "MaxSrcRectTotal", 0u) &&
+            putNum(source, "IOMFBMaxCompressedSizeInBytes", 32u * 1024u * 1024u) &&
+            putNum(source, "IOMFBCompressionSupport", 0u) &&
+            putNum(source, "IOMFBAsyncRGBCompressionSupport", 0u)) {
+            setProperty("IOMFBMaxSrcPixels", source);
+        }
+        if (scaling && putNum(scaling, "RGBLayer_MinScaleFraction", 1u) && putNum(scaling, "RGBLayer_MaxScale", 1u)) {
+            setProperty("IOMFBScalingLimits", scaling);
+        }
+        setProperty("SupportRelbufInfoCb", 1ULL, 32);
+        OSSafeReleaseNULL(transport);
+        OSSafeReleaseNULL(source);
+        OSSafeReleaseNULL(scaling);
+    }
+
+    bool ensureScratchLocked(uint32_t width, uint32_t height) {
+        const uint32_t stride = (width * 4u + 63u) & ~63u;
+        const uint64_t bytes = (static_cast<uint64_t>(stride) * height + 4095ull) & ~4095ull;
+        if (bytes > static_cast<uint64_t>(kExtMaxPages) * 4096ull) return false;
+        if (scratchBuf && scratchIova && scratchBytes >= bytes) {
+            scratchStride = stride;
+            return true;
+        }
+        if (!pageList) {
+            pageList = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * kExtMaxPages));
+            if (!pageList) return false;
+        }
+        if (scratchBuf) {
+            (void)native_ufs_dpu_map(kExtScratchSlot, nullptr, 0u);
+            scratchBuf->complete();
+            OSSafeReleaseNULL(scratchBuf);
+            scratchIova = 0u;
+            scratchBytes = 0ull;
+        }
+        uint64_t allocBytes = bytes;
+        if (allocBytes < (8ull << 20)) allocBytes = (8ull << 20);
+        if (allocBytes > static_cast<uint64_t>(kExtMaxPages) * 4096ull) {
+            allocBytes = static_cast<uint64_t>(kExtMaxPages) * 4096ull;
+        }
+        IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
+            allocBytes, 4096u);
+        if (!buf) return false;
+        if (buf->prepare() != kIOReturnSuccess) {
+            buf->release();
+            return false;
+        }
+        void *va = buf->getBytesNoCopy();
+        if (va) {
+            bzero(va, allocBytes);
+            clean_dcache64(reinterpret_cast<addr64_t>(va), static_cast<unsigned>(allocBytes), 0);
+        }
+        unsigned count = 0u;
+        bool ok = true;
+        for (IOByteCount off = 0; off < allocBytes && ok; ) {
+            IOByteCount segLen = 0;
+            const addr64_t pa = buf->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+            if (!pa || (pa & 0xfffu) || !segLen || pa >= (1ULL << 36) ||
+                (segLen < allocBytes - off && (segLen & 0xfffu))) {
+                ok = false;
+                break;
+            }
+            for (IOByteCount at = 0; at < segLen && off + at < allocBytes; at += 4096u) {
+                if (count >= kExtMaxPages) { ok = false; break; }
+                pageList[count++] = pa + at;
+            }
+            off += segLen;
+        }
+        const uint32_t iova = ok ? native_ufs_dpu_map(kExtScratchSlot, pageList, count) : 0u;
+        if (!iova) {
+            buf->complete();
+            buf->release();
+            return false;
+        }
+        scratchBuf = buf;
+        scratchIova = iova;
+        scratchStride = stride;
+        scratchBytes = allocBytes;
+        return true;
+    }
+
+    void releaseAllDirectSlotsLocked() {
+        shownSlot = -1;
+        pendingSlot = -1;
+        for (unsigned k = 0; k < kExtDirectSlots; ++k) {
+            if (directSlots[k].surface) {
+                (void)native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0u);
+                if (directSlots[k].memory) {
+                    directSlots[k].memory->complete();
+                    OSSafeReleaseNULL(directSlots[k].memory);
+                }
+                OSSafeReleaseNULL(directSlots[k].surface);
+                directSlots[k] = {};
+            }
+        }
+    }
+
+    int mapDirectSurfaceLocked(OSObject *surface, IOMemoryDescriptor *memory) {
+        if (!surface || !memory || !pageList) return -1;
+        ++directClock;
+        for (unsigned k = 0; k < kExtDirectSlots; ++k) {
+            if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
+                directSlots[k].used = directClock;
+                return static_cast<int>(k);
+            }
+        }
+        int pick = -1;
+        for (unsigned k = 0; k < kExtDirectSlots; ++k) {
+            if (static_cast<int>(k) == shownSlot || static_cast<int>(k) == pendingSlot) continue;
+            if (pick < 0 || !directSlots[k].surface ||
+                (directSlots[pick].surface && directSlots[k].used < directSlots[pick].used)) {
+                pick = static_cast<int>(k);
+            }
+        }
+        if (pick < 0) return -1;
+
+        ExtDirectSlot &slot = directSlots[pick];
+        if (slot.surface) {
+            if (!native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), nullptr, 0u)) {
+                return -1;
+            }
+            slot.memory->complete();
+            OSSafeReleaseNULL(slot.memory);
+            OSSafeReleaseNULL(slot.surface);
+            slot = {};
+        }
+
+        const IOByteCount memLen = memory->getLength();
+        if (!memLen || memLen > static_cast<IOByteCount>(kExtMaxPages) * 4096u) return -1;
+        if (memory->prepare() != kIOReturnSuccess) return -1;
+
+        unsigned count = 0u;
+        bool ok = true;
+        for (IOByteCount off = 0; off < memLen && ok; ) {
+            IOByteCount segLen = 0;
+            const addr64_t pa = memory->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+            if (!pa || (pa & 0xfffu) || !segLen || pa >= (1ULL << 36) ||
+                (segLen < memLen - off && (segLen & 0xfffu))) {
+                ok = false;
+                break;
+            }
+            for (IOByteCount at = 0; at < segLen && off + at < memLen; at += 4096u) {
+                if (count >= kExtMaxPages) { ok = false; break; }
+                pageList[count++] = pa + at;
+            }
+            off += segLen;
+        }
+        const uint32_t iova = ok ? native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), pageList, count) : 0u;
+        if (!iova) {
+            memory->complete();
+            return -1;
+        }
+        surface->retain();
+        memory->retain();
+        slot.surface = surface;
+        slot.memory = memory;
+        slot.iova = iova;
+        slot.used = directClock;
+        slot.uncached = native_legacy_pages_uncached(pageList, count);
+        if (!slot.uncached) cleanPhysPages(pageList, count);
+        return pick;
+    }
+
+    void publishChildDisplayEdidLocked(OSData *edidData, uint32_t vendorId, uint32_t productId,
+                                       const char *name) {
+        if (childDisplay) {
+            if (edidData) childDisplay->setProperty("IODisplayEDID", edidData);
+            childDisplay->setProperty("DisplayVendorID", vendorId, 32);
+            childDisplay->setProperty("DisplayProductID", productId, 32);
+            if (name && name[0]) childDisplay->setProperty("ProductName", name);
+            return;
+        }
+        IOService *nub = OSTypeAlloc(IOService);
+        if (!nub) return;
+        if (!nub->init()) {
+            nub->release();
+            return;
+        }
+        nub->setName("ExternalDisplay");
+        nub->setProperty("IOClass", "IODisplay");
+        nub->setProperty("DisplayVendorID", vendorId, 32);
+        nub->setProperty("DisplayProductID", productId, 32);
+        if (name && name[0]) nub->setProperty("ProductName", name);
+        if (edidData) nub->setProperty("IODisplayEDID", edidData);
+        childDisplay = nub;
+        if (childNubCall) {
+            this->retain();
+            nub->retain();
+            if (thread_call_enter1(childNubCall, nub)) {
+                nub->release();
+                this->release();
+            }
+        }
+    }
+
+    bool publishEdidPropertiesLocked() {
+        Tb710fuDpTiming raw[TB710FU_DP_MAX_MODES] = {};
+        const unsigned rawCount = tb710fu_dp_get_modes(raw, TB710FU_DP_MAX_MODES);
+        const uint32_t maxPclk = tb710fu_dp_max_pclk_khz();
+
+        modeCount = 0u;
+        for (unsigned i = 0; i < rawCount && modeCount < TB710FU_DP_MAX_MODES; ++i) {
+            const Tb710fuDpTiming &m = raw[i];
+            if (!m.h_active || !m.v_active || (m.h_active & 1u) ||
+                m.h_active > 3840u || m.v_active > 2160u) continue;
+            const uint64_t stride = (static_cast<uint64_t>(m.h_active) * 4ull + 63ull) & ~63ull;
+            if (stride * m.v_active > static_cast<uint64_t>(kExtMaxPages) * 4096ull) continue;
+            if (maxPclk && m.pixel_clock_khz > maxPclk) continue;
+            modes[modeCount++] = m;
+        }
+        if (modeCount == 0u) {
+            Tb710fuDpTiming cur = {};
+            if (tb710fu_dp_get_active_mode(&cur) && cur.h_active && cur.v_active) {
+                modes[modeCount++] = cur;
+            } else {
+                modes[modeCount++] = Tb710fuDpTiming{148500u, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 1, 0};
+            }
+        }
+
+        activeModeIdx = 0u;
+        for (unsigned i = 0; i < modeCount; ++i) {
+            if (modes[i].preferred) { activeModeIdx = i; break; }
+        }
+        activeMode = modes[activeModeIdx];
+        activeColorID = kExtColorID;
+        activeTimingID = static_cast<uint32_t>(kExtTimingBase + activeModeIdx);
+        activeWidth = activeMode.h_active;
+        activeHeight = activeMode.v_active;
+        vsyncHz = activeMode.refresh_hz ? activeMode.refresh_hz : 60u;
+        nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
+
+        char mfg[4] = {};
+        char name[16] = {};
+        uint16_t prodId = 0u;
+        uint8_t wCm = 0u, hCm = 0u;
+        tb710fu_dp_get_identity(mfg, &prodId, &wCm, &hCm, name);
+        if (!mfg[0]) strlcpy(mfg, "DPX", sizeof(mfg));
+        if (!name[0]) strlcpy(name, "External DP", sizeof(name));
+
+        /* CRITICAL for macOS 27.3 external displays (isMainDisplay() == false):
+         * Advertise ONLY standard 8-bit sRGB (colorimetry=1, depth=8, eotf=0).
+         * Colorimetry=16 (NativeRGB) causes QuartzCore to allocate 2-plane 'b3a8'
+         * (MTLPixelFormat 550) which Adreno Metal does not support -> WindowServer crash. */
+        OSObject *color = native_legacy_ioav_color(2u, 8u, 0u, 0u, 0u, 1u, false,
+                                                   nullptr, nullptr, nullptr, nullptr);
+        OSArray *colors = OSArray::withCapacity(1);
+        OSArray *timingColors = OSArray::withCapacity(1);
+        OSArray *timings = OSArray::withCapacity(modeCount);
+        OSDictionary *attributes = OSDictionary::withCapacity(16);
+        OSDictionary *product = OSDictionary::withCapacity(8);
+        OSDictionary *chromaticity = OSDictionary::withCapacity(3);
+        OSDictionary *white = makePoint(20493u, 21561u);
+
+        uint8_t edidBuf[512] = {};
+        const unsigned edidLen = tb710fu_dp_get_edid(edidBuf, sizeof(edidBuf));
+        OSData *edidData = (edidLen >= 128u)
+            ? OSData::withBytes(edidBuf, edidLen)
+            : buildSyntheticEdid(activeMode, mfg, prodId, wCm, hCm, name);
+
+        bool done = false;
+        do {
+            if (!color || !colors || !timingColors || !timings || !attributes ||
+                !product || !chromaticity || !white) {
+                break;
+            }
+            auto setElemId = [](OSObject *elem, uint64_t id, uint32_t score) {
+                auto *base = reinterpret_cast<uint8_t *>(elem);
+                memcpy(base + kIOAVElementID, &id, 8);
+                memcpy(base + kIOAVElementScore, &score, 4);
+            };
+            setElemId(color, kExtColorID, static_cast<uint32_t>(kExtColorID));
+            if (!colors->setObject(color) || !timingColors->setObject(color)) break;
+
+            bool timingsOk = true;
+            for (unsigned i = 0; i < modeCount; ++i) {
+                const Tb710fuDpTiming &m = modes[i];
+                IOAVTimingData td = {};
+                td.fixed0[0] = 1u;
+                td.clockHz = m.pixel_clock_khz * 1000u;
+                td.hTotal = static_cast<uint32_t>(m.h_active) + static_cast<uint32_t>(m.h_blank);
+                td.hActive = m.h_active;
+                td.hBlank = m.h_blank;
+                td.hFrontPorch = m.h_front_porch;
+                td.hSyncWidth = m.h_sync_width;
+                td.hPolarity = m.h_sync_neg ? 0u : 1u;
+                td.vTotal = static_cast<uint32_t>(m.v_active) + static_cast<uint32_t>(m.v_blank);
+                td.vActive = m.v_active;
+                td.vBlank = m.v_blank;
+                td.vFrontPorch = m.v_front_porch;
+                td.vSyncWidth = m.v_sync_width;
+                td.vPolarity = m.v_sync_neg ? 0u : 1u;
+                td.fixed1[0] = 1u;
+                td.fixed1[1] = 1u;
+                OSObject *te = native_legacy_ioav_timing(&td, 2u, 0u);
+                if (!te) { timingsOk = false; break; }
+                const uint32_t tid = static_cast<uint32_t>(kExtTimingBase + i);
+                setElemId(te, tid, (i == activeModeIdx) ? 0x7fffffffu : (0x100000u - i));
+                native_legacy_ioav_timing_colors(te, timingColors);
+                if (!timings->setObject(te)) { te->release(); timingsOk = false; break; }
+                te->release();
+            }
+            if (!timingsOk) break;
+
+            const uint32_t vendorId = eisaMfgId(mfg);
+            const uint32_t physWmm = wCm ? (static_cast<uint32_t>(wCm) * 10u) : 600u;
+            const uint32_t physHmm = hCm ? (static_cast<uint32_t>(hCm) * 10u) : 340u;
+            putStr(product, "ManufacturerID", mfg);
+            putStr(product, "ProductName", name);
+            putNum(product, "LegacyManufacturerID", vendorId);
+            putNum(product, "ProductID", prodId ? prodId : 0x7100u);
+            putNum(product, "SerialNumber", 0x710f0001u);
+            putNum(product, "WeekOfManufacture", 1u);
+            putNum(product, "YearOfManufacture", 2026u);
+            chromaticity->setObject("White", white);
+
+            putNum(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(activeWidth) << 16) / activeHeight);
+            putNum(attributes, "NativeFormatHorizontalPixels", activeWidth);
+            putNum(attributes, "NativeFormatVerticalPixels", activeHeight);
+            putNum(attributes, "HorizontalAttributesInMillimeters", physWmm);
+            putNum(attributes, "VerticalAttributesInMillimeters", physHmm);
+            putNum(attributes, "MaxHorizontalImageSize", wCm ? wCm : 60u);
+            putNum(attributes, "MaxVerticalImageSize", hCm ? hCm : 34u);
+            attributes->setObject("ProductAttributes", product);
+            attributes->setObject("Chromaticity", chromaticity);
+            attributes->setObject("HasHDMILegacyEDIDInfo", kOSBooleanFalse);
+
+            setProperty("ColorElements", colors);
+            setProperty("TimingElements", timings);
+            setProperty("DisplayAttributes", attributes);
+            setProperty("ProductAttributes", product);
+            setProperty("NormalModeActive", kOSBooleanTrue);
+            setProperty("DisplayWidth", activeWidth, 32);
+            setProperty("DisplayHeight", activeHeight, 32);
+            setProperty("DPColorModeId", activeColorID, 32);
+            setProperty("DPTimingModeId", activeTimingID, 32);
+            setProperty("DisplayVendorID", vendorId, 32);
+            setProperty("DisplayProductID", prodId ? prodId : 0x7100u, 32);
+            if (edidData) setProperty("IODisplayEDID", edidData);
+            publishChildDisplayEdidLocked(edidData, vendorId, prodId ? prodId : 0x7100u, name);
+            done = true;
+        } while (false);
+
+        OSSafeReleaseNULL(edidData);
+        OSSafeReleaseNULL(white);
+        OSSafeReleaseNULL(chromaticity);
+        OSSafeReleaseNULL(product);
+        OSSafeReleaseNULL(attributes);
+        OSSafeReleaseNULL(timings);
+        OSSafeReleaseNULL(timingColors);
+        OSSafeReleaseNULL(colors);
+        OSSafeReleaseNULL(color);
+
+        installBootDimensions(activeWidth, activeHeight);
+        (void)native_legacy_set_refresh_properties(this);
+        __atomic_store_n(&gExtStats[1], activeWidth, __ATOMIC_RELAXED);
+        __atomic_store_n(&gExtStats[2], activeHeight, __ATOMIC_RELAXED);
+        __atomic_store_n(&gExtStats[3], vsyncHz, __ATOMIC_RELAXED);
+        __atomic_store_n(&gExtStats[4], activeTimingID, __ATOMIC_RELAXED);
+        return done;
+    }
+
+    void updateRefreshRateLocked(uint32_t hz) {
+        vsyncHz = (hz >= 24u && hz <= 144u) ? hz : 60u;
+        nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
+        (void)native_legacy_set_refresh_properties(this);
+        __atomic_store_n(&gExtStats[3], vsyncHz, __ATOMIC_RELAXED);
+    }
+
+    void armFallbackVsyncLocked() {
+        if (!fallbackVsyncTimer || !connected || !powered || stopping) return;
+        const uint32_t ms = (vsyncHz > 0u) ? (1000u / vsyncHz + 4u) : 20u;
+        fallbackVsyncTimer->setTimeoutMS(ms);
+    }
+
+    void finishInflightSwapLocked() {
+        if (!swapInFlight) return;
+        if (pendingSlot >= 0) shownSlot = pendingSlot;
+        pendingSlot = -1;
+        pendingHasFence = false;
+        swapInFlight = false;
+        if (latchTimer) latchTimer->cancelTimeout();
+
+        /* Parent completeCurrentSwap() invokes our notifyCrcReady(swapID) to dispatch
+         * relbufinfo + swapInfo notifications back to WindowServer cleanly. */
+        native_legacy_parent_complete_current_swap(this);
+        __atomic_fetch_add(&gExtStats[9], 1u, __ATOMIC_RELAXED);
+
+        if (pendingSwapRequest() && connected && powered && !stopping) {
+            kickOnceLocked();
+        }
+    }
+
+    void checkLatchOnGate(uint64_t nowAbs) {
+        if (!swapInFlight) return;
+        if (pendingHasFence) {
+            uint32_t sub = 0u, ret = 0u;
+            if (native_adreno_fences(&sub, &ret) && static_cast<int32_t>(ret - pendingFenceTarget) < 0) {
+                uint64_t elapsedNs = 0ull;
+                absolutetime_to_nanoseconds(nowAbs - pendingStartAbs, &elapsedNs);
+                if (elapsedNs < 50000000ull) {
+                    if (latchTimer) latchTimer->setTimeoutUS(500u);
+                    return;
+                }
+            }
+            pendingHasFence = false;
+        }
+        if (!connected || !powered || !tb710fu_dp_dpu_is_active()) {
+            finishInflightSwapLocked();
+            return;
+        }
+        const uint32_t curFrame = tb710fu_dp_dpu_frame_count();
+        const bool pendingFlush = tb710fu_dp_dpu_flush_pending();
+        uint64_t elapsedNs = 0ull;
+        absolutetime_to_nanoseconds(nowAbs - pendingStartAbs, &elapsedNs);
+        if (!pendingFlush || curFrame != pendingFrameAtFlip || elapsedNs >= 35000000ull) {
+            finishInflightSwapLocked();
+        } else if (latchTimer) {
+            latchTimer->setTimeoutUS(1500u);
+        }
+    }
+
+    void handleVsyncOnGate(uint64_t absTime, uint64_t contTime, bool fromHwIrq) {
+        if (stopping || !connected || !powered) return;
+        if (fromHwIrq) {
+            handledIrqSeq = __atomic_load_n(&irqSeq, __ATOMIC_ACQUIRE);
+            armFallbackVsyncLocked();
+        } else {
+            const uint32_t seq = __atomic_load_n(&irqSeq, __ATOMIC_ACQUIRE);
+            if (seq != handledIrqSeq) {
+                handledIrqSeq = seq;
+                armFallbackVsyncLocked();
+                return;
+            }
+            armFallbackVsyncLocked();
+        }
+        lastVsyncSent = absTime;
+        __atomic_fetch_add(&gExtStats[10], 1u, __ATOMIC_RELAXED);
+        native_legacy_vsync_notify(this, absTime, contTime, vsyncInterval);
+        if (swapInFlight) checkLatchOnGate(absTime);
+        else if (pendingSwapRequest()) kickOnceLocked();
+    }
+
+    bool presentSwapRequestLocked(const OriginalLegacySwapRequest *request) {
+        auto *bytes = reinterpret_cast<const uint8_t *>(request);
+        uint32_t updated = 0u, disabled = 0u, bgColor = 0u;
+        memcpy(&updated, bytes + kRequestMasks + 0, 4);
+        memcpy(&disabled, bytes + kRequestMasks + 4, 4);
+        memcpy(&bgColor, bytes + kRequestOptions + 0, 4);
+
+        const bool isBlank = native_legacy_blank_state(updated, disabled, bgColor) != 0;
+        OSObject *surface = nullptr;
+        memcpy(&surface, bytes + kRequestSurfaces, sizeof(surface));
+        if (isBlank || !surface) {
+            pendingSlot = -1;
+            pendingHasFence = false;
+            pendingFrameAtFlip = tb710fu_dp_dpu_frame_count();
+            pendingStartAbs = mach_absolute_time();
+            (void)tb710fu_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, true);
+            __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+            return true;
+        }
+
+        IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
+        const uint32_t sw = static_cast<uint32_t>(native_legacy_surface_width(surface));
+        const uint32_t sh = static_cast<uint32_t>(native_legacy_surface_height(surface));
+        const uint32_t sStride = static_cast<uint32_t>(native_legacy_surface_stride(surface));
+        const uint32_t fmt = native_legacy_surface_format(surface);
+        if (!memory || !sw || !sh) return false;
+
+        /* Bounded wait on GPU retirement before scanning the surface */
+        uint32_t sub = 0u, ret = 0u;
+        if (native_adreno_fences(&sub, &ret) && static_cast<int32_t>(sub - ret) > 0) {
+            for (unsigned spin = 0; spin < 400u; ++spin) {
+                if (!native_adreno_fences(&sub, &ret) || static_cast<int32_t>(ret - sub) >= 0) break;
+                IODelay(25);
+            }
+            pendingHasFence = (static_cast<int32_t>(ret - sub) < 0);
+            pendingFenceTarget = sub;
+        } else {
+            pendingHasFence = false;
+        }
+
+        if (fmt == kFormatRGhA) {
+            if (!ensureScratchLocked(activeWidth, activeHeight) || !scratchBuf) return false;
+            IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+            if (!view) return false;
+            const uint32_t copyW = (sw < activeWidth) ? sw : activeWidth;
+            const uint32_t copyH = (sh < activeHeight) ? sh : activeHeight;
+            void *dst = scratchBuf->getBytesNoCopy();
+            const void *src = reinterpret_cast<const void *>(view->getVirtualAddress());
+            if (dst && src) {
+                flush_dcache64(static_cast<addr64_t>(view->getVirtualAddress()),
+                               static_cast<unsigned>(view->getLength()), 0);
+                if (convertRghaToBgra(dst, scratchBytes, scratchStride, src, view->getLength(), sStride, copyW, copyH)) {
+                    clean_dcache64(reinterpret_cast<addr64_t>(dst),
+                                   static_cast<unsigned>(static_cast<uint64_t>(scratchStride) * copyH), 0);
+                }
+            }
+            view->release();
+            pendingSlot = -1;
+            pendingFrameAtFlip = tb710fu_dp_dpu_frame_count();
+            pendingStartAbs = mach_absolute_time();
+            (void)tb710fu_dp_dpu_flip(scratchIova, scratchStride, copyW, copyH, false);
+            __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+            return true;
+        }
+
+        /* Fast zero-copy path: map WindowServer IOSurface directly into DPU SMMU slots 8..10 */
+        const int slotIdx = mapDirectSurfaceLocked(surface, memory);
+        if (slotIdx >= 0) {
+            ExtDirectSlot &slot = directSlots[slotIdx];
+            if (!slot.uncached) {
+                native_legacy_clean_direct_descriptor(memory, 0ull, memory->getLength());
+            }
+            pendingSlot = slotIdx;
+            pendingFrameAtFlip = tb710fu_dp_dpu_frame_count();
+            pendingStartAbs = mach_absolute_time();
+            (void)tb710fu_dp_dpu_flip(slot.iova, sStride, sw, sh, false);
+            __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+            return true;
+        }
+
+        /* Fallback CPU copy into slot 11 scratch */
+        if (!ensureScratchLocked(activeWidth, activeHeight) || !scratchBuf) return false;
+        IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+        if (!view) return false;
+        const uint32_t copyW = (sw < activeWidth) ? sw : activeWidth;
+        const uint32_t copyH = (sh < activeHeight) ? sh : activeHeight;
+        auto *dst = static_cast<uint8_t *>(scratchBuf->getBytesNoCopy());
+        const auto *src = reinterpret_cast<const uint8_t *>(view->getVirtualAddress());
+        if (dst && src) {
+            flush_dcache64(static_cast<addr64_t>(view->getVirtualAddress()),
+                           static_cast<unsigned>(view->getLength()), 0);
+            for (uint32_t y = 0; y < copyH; ++y) {
+                memcpy(dst + static_cast<uint64_t>(y) * scratchStride,
+                       src + static_cast<uint64_t>(y) * sStride,
+                       static_cast<size_t>(copyW) * 4u);
+            }
+            clean_dcache64(reinterpret_cast<addr64_t>(dst),
+                           static_cast<unsigned>(static_cast<uint64_t>(scratchStride) * copyH), 0);
+        }
+        view->release();
+        pendingSlot = -1;
+        pendingFrameAtFlip = tb710fu_dp_dpu_frame_count();
+        pendingStartAbs = mach_absolute_time();
+        (void)tb710fu_dp_dpu_flip(scratchIova, scratchStride, copyW, copyH, false);
+        __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+
+    void kickOnceLocked() {
+        if (swapInFlight || stopping) return;
+        const OriginalLegacySwapRequest *request = pendingSwapRequest();
+        if (!request) return;
+        if (!activateOnlyPendingSwap(request)) return;
+        swapInFlight = true;
+        if (!connected || !powered || !tb710fu_dp_dpu_is_active()) {
+            finishInflightSwapLocked();
+            return;
+        }
+        if (!presentSwapRequestLocked(request)) {
+            finishInflightSwapLocked();
+            return;
+        }
+        if (latchTimer) latchTimer->setTimeoutUS(2000u);
+    }
+
+    void handleHotplugOnGate(bool plug, uint64_t token) {
+        if (stopping) return;
+        if (token && !tb710fu_dp_hotplug_token_current(this, token)) return;
+
+        if (!plug) {
+            if (!connected && !tb710fu_dp_dpu_is_active()) return;
+            connected = false;
+            __atomic_store_n(&gExtStats[0], 0u, __ATOMIC_RELAXED);
+            if (fallbackVsyncTimer) fallbackVsyncTimer->cancelTimeout();
+            if (latchTimer) latchTimer->cancelTimeout();
+            if (reannounceTimer) reannounceTimer->cancelTimeout();
+            tb710fu_ext_vblank_enable(false);
+            (void)tb710fu_dp_dpu_stop();
+            releaseAllDirectSlotsLocked();
+            if (swapInFlight) finishInflightSwapLocked();
+            while (pendingSwapRequest()) {
+                if (!activateOnlyPendingSwap(pendingSwapRequest())) break;
+                native_legacy_parent_complete_current_swap(this);
+            }
+            __atomic_fetch_add(&gExtStats[11], 1u, __ATOMIC_RELAXED);
+            announcePowered(false);
+            native_legacy_hotplug_notify(this, 0u);
+            printf("TB710FU ExtDisplay: hotplug OUT delivered\n");
+            return;
+        }
+
+        if (!tb710fu_dp_is_connected()) return;
+        (void)publishEdidPropertiesLocked();
+        if (!ensureScratchLocked(activeWidth, activeHeight)) {
+            printf("TB710FU ExtDisplay: scratch allocation failed %ux%u\n", activeWidth, activeHeight);
+            return;
+        }
+        if (!tb710fu_dp_dpu_start(&activeMode, scratchIova, scratchStride, true)) {
+            printf("TB710FU ExtDisplay: DPU start failed %ux%u@%uHz\n",
+                   activeWidth, activeHeight, vsyncHz);
+            return;
+        }
+        connected = true;
+        powered = true;
+        reannounceTries = 0u;
+        __atomic_store_n(&gExtStats[0], 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gExtStats[11], 1u, __ATOMIC_RELAXED);
+        announcePowered(true);
+        native_legacy_hotplug_notify(this, 1u);
+        armFallbackVsyncLocked();
+        printf("TB710FU ExtDisplay: hotplug IN delivered %ux%u@%uHz (modes=%u)\n",
+               activeWidth, activeHeight, vsyncHz, modeCount);
+        if (pendingSwapRequest()) kickOnceLocked();
+    }
+
+public:
+    bool init(OSDictionary *dict = nullptr) override {
+        native_tb710fu_ext_adopt(this);
+        if (!IOService::init(dict)) return false;
+        shownSlot = -1;
+        pendingSlot = -1;
+        activeWidth = 1920u;
+        activeHeight = 1080u;
+        vsyncHz = 60u;
+        activeColorID = kExtColorID;
+        activeTimingID = kExtTimingBase;
+        colorRemapMode = 6u;
+        powered = true;
+        return true;
+    }
+
+    bool start(IOService *provider) override {
+        if (!native_legacy_parent_start(this, provider)) {
+            printf("TB710FU ExtDisplay: parent start failed\n");
+            return false;
+        }
+        if (!hardwareStarted && !startHardware()) {
+            printf("TB710FU ExtDisplay: startHardware failed\n");
+            native_legacy_parent_stop(this, provider);
+            return false;
+        }
+
+        announcePowered(true);
+        publishOneLayer();
+
+        static IOPMPowerState states[2] = {};
+        states[0].version = states[1].version = 1;
+        states[1].capabilityFlags = kIOPMDeviceUsable;
+        PMinit();
+        logicalPM = true;
+        provider->joinPMtree(this);
+        if (registerPowerDriver(this, states, 2) == kIOReturnSuccess) {
+            changePowerStateToPriv(1);
+        }
+
+        IOWorkLoop *loop = getWorkLoop();
+        if (!loop) {
+            printf("TB710FU ExtDisplay: parent getWorkLoop() null\n");
+            return false;
+        }
+        childNubCall = thread_call_allocate(childNubWorker, this);
+        vsyncSource = IOInterruptEventSource::interruptEventSource(
+            this, [](OSObject *owner, IOInterruptEventSource *, int) {
+                auto *s = static_cast<Tb710fuExternalDisplay *>(owner);
+                const uint64_t absT = __atomic_load_n(&s->irqLastAbs, __ATOMIC_ACQUIRE);
+                const uint64_t contT = __atomic_load_n(&s->irqLastCont, __ATOMIC_ACQUIRE);
+                s->handleVsyncOnGate(absT ? absT : mach_absolute_time(),
+                                     contT ? contT : mach_continuous_time(), true);
+            });
+        fallbackVsyncTimer = IOTimerEventSource::timerEventSource(
+            this, [](OSObject *owner, IOTimerEventSource *) {
+                auto *s = static_cast<Tb710fuExternalDisplay *>(owner);
+                s->handleVsyncOnGate(mach_absolute_time(), mach_continuous_time(), false);
+            });
+        latchTimer = IOTimerEventSource::timerEventSource(
+            this, [](OSObject *owner, IOTimerEventSource *) {
+                auto *s = static_cast<Tb710fuExternalDisplay *>(owner);
+                s->checkLatchOnGate(mach_absolute_time());
+            });
+        reannounceTimer = IOTimerEventSource::timerEventSource(
+            this, [](OSObject *owner, IOTimerEventSource *) {
+                auto *s = static_cast<Tb710fuExternalDisplay *>(owner);
+                if (!s->connected || s->stopping) return;
+                if (__atomic_load_n(&gExtStats[8], __ATOMIC_RELAXED) > 0u) return;
+                s->reannounceTries++;
+                printf("TB710FU ExtDisplay: cold-boot hotplug re-announce #%u\n", s->reannounceTries);
+                s->announcePowered(true);
+                native_legacy_hotplug_notify(s, 1u);
+                if (s->reannounceTries < 3u) s->reannounceTimer->setTimeoutMS(1500u);
+            });
+        if (!vsyncSource || !fallbackVsyncTimer || !latchTimer || !reannounceTimer ||
+            loop->addEventSource(vsyncSource) != kIOReturnSuccess ||
+            loop->addEventSource(fallbackVsyncTimer) != kIOReturnSuccess ||
+            loop->addEventSource(latchTimer) != kIOReturnSuccess ||
+            loop->addEventSource(reannounceTimer) != kIOReturnSuccess) {
+            printf("TB710FU ExtDisplay: event sources attach failed\n");
+            return false;
+        }
+
+        tb710fu_ext_vblank_register(extVblankIrqCallback, this);
+        tb710fu_dp_set_hotplug_cb(dpHotplugStatic, this, dpRetainStatic, dpReleaseStatic);
+        printf("TB710FU ExtDisplay: started on parent workLoop=%p\n", loop);
+        return true;
+    }
+
+    void stop(IOService *provider) override {
+        __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
+        tb710fu_dp_clear_hotplug_cb(this);
+        tb710fu_ext_vblank_enable(false);
+        tb710fu_ext_vblank_register(nullptr, nullptr);
+        if (IOWorkLoop *loop = getWorkLoop()) {
+            loop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                auto *s = static_cast<Tb710fuExternalDisplay *>(owner);
+                if (s->fallbackVsyncTimer) s->fallbackVsyncTimer->cancelTimeout();
+                if (s->latchTimer) s->latchTimer->cancelTimeout();
+                if (s->reannounceTimer) s->reannounceTimer->cancelTimeout();
+                (void)tb710fu_dp_dpu_stop();
+                s->releaseAllDirectSlotsLocked();
+                return kIOReturnSuccess;
+            }, this);
+            if (vsyncSource) { loop->removeEventSource(vsyncSource); OSSafeReleaseNULL(vsyncSource); }
+            if (fallbackVsyncTimer) { loop->removeEventSource(fallbackVsyncTimer); OSSafeReleaseNULL(fallbackVsyncTimer); }
+            if (latchTimer) { loop->removeEventSource(latchTimer); OSSafeReleaseNULL(latchTimer); }
+            if (reannounceTimer) { loop->removeEventSource(reannounceTimer); OSSafeReleaseNULL(reannounceTimer); }
+        }
+        if (logicalPM) { PMstop(); logicalPM = false; }
+        native_legacy_parent_stop(this, provider);
+    }
+
+    void free() override {
+        __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
+        tb710fu_dp_clear_hotplug_cb(this);
+        tb710fu_ext_vblank_register(nullptr, nullptr);
+        if (childNubCall) {
+            thread_call_cancel_wait(childNubCall);
+            thread_call_free(childNubCall);
+            childNubCall = nullptr;
+        }
+        releaseAllDirectSlotsLocked();
+        if (scratchBuf) {
+            (void)native_ufs_dpu_map(kExtScratchSlot, nullptr, 0u);
+            scratchBuf->complete();
+            OSSafeReleaseNULL(scratchBuf);
+        }
+        if (pageList) {
+            IOFree(pageList, sizeof(uint64_t) * kExtMaxPages);
+            pageList = nullptr;
+        }
+        OSSafeReleaseNULL(defaultSurface);
+        OSSafeReleaseNULL(childDisplay);
+        if (logicalPM) { PMstop(); logicalPM = false; }
+        native_legacy_parent_free(this);
+    }
+
+    void registerService(IOOptionBits options = 0) override {
+        publishOneLayer();
+        setProperty("IOMFBDisplayRefresh", kOSBooleanTrue);
+        (void)native_legacy_set_refresh_properties(this);
+        IOService::registerService(options);
+    }
+
+    IOReturn setPowerState(unsigned long ordinal, IOService *device) override {
+        const IOReturn rc = native_legacy_parent_set_power_state(this, ordinal, device);
+        IOWorkLoop *loop = getWorkLoop();
+        if (loop && !stopping) {
+            loop->runAction([](OSObject *owner, void *a0, void *, void *, void *) -> IOReturn {
+                auto *s = static_cast<Tb710fuExternalDisplay *>(owner);
+                const bool wantOn = (reinterpret_cast<uintptr_t>(a0) != 0u);
+                if (s->powered == wantOn) return kIOReturnSuccess;
+                s->powered = wantOn;
+                if (s->connected) {
+                    if (!wantOn) {
+                        if (s->fallbackVsyncTimer) s->fallbackVsyncTimer->cancelTimeout();
+                        if (s->scratchIova) {
+                            (void)tb710fu_dp_dpu_flip(s->scratchIova, s->scratchStride,
+                                                      s->activeWidth, s->activeHeight, true);
+                        }
+                        (void)tb710fu_dp_set_sink_power(false);
+                    } else {
+                        (void)tb710fu_dp_set_sink_power(true);
+                        s->armFallbackVsyncLocked();
+                        s->kickOnceLocked();
+                    }
+                }
+                return kIOReturnSuccess;
+            }, this, reinterpret_cast<void *>(ordinal));
+        }
+        return rc;
+    }
+
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           IOUserClient **handler) override {
+        const IOReturn rc = native_legacy_parent_new_user_client(this, owningTask, securityID, type, handler);
+        IOWorkLoop *loop = getWorkLoop();
+        if (rc == kIOReturnSuccess && loop && !stopping) {
+            loop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                auto *s = static_cast<Tb710fuExternalDisplay *>(owner);
+                if (s->connected && __atomic_load_n(&gExtStats[8], __ATOMIC_RELAXED) == 0u &&
+                    s->reannounceTimer && s->reannounceTries < 3u) {
+                    s->reannounceTimer->setTimeoutMS(600u);
+                }
+                return kIOReturnSuccess;
+            }, this);
+        }
+        return rc;
+    }
+
+    /* ---- 28 classified IOMobileFramebufferLegacy virtual overrides --------- */
+    IOReturn swap_submit(IOMFBSwapRec *record, IOUserClient *client, uint32_t *result) override {
+        return native_legacy_parent_swap_submit(this, record, client, result);
+    }
+
+    IOReturn setDisplayDevice(uint32_t) override { return kIOReturnSuccess; }
+    bool isMainDisplay() override { return false; }
+
+    IOReturn setDigitalOutMode(uint32_t colorID, uint32_t timingID) override {
+        if (colorID != kExtColorID) return kIOReturnBadArgument;
+        if (timingID < kExtTimingBase || timingID >= kExtTimingBase + modeCount) {
+            return kIOReturnBadArgument;
+        }
+        IOWorkLoop *loop = getWorkLoop();
+        if (!loop || stopping) return kIOReturnNotReady;
+        return loop->runAction([](OSObject *owner, void *a0, void *a1, void *, void *) -> IOReturn {
+            auto *s = static_cast<Tb710fuExternalDisplay *>(owner);
+            const uint32_t cid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a0));
+            const uint32_t tid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a1));
+            const unsigned idx = tid - static_cast<uint32_t>(kExtTimingBase);
+            if (!s->connected || idx >= s->modeCount) return kIOReturnNotReady;
+            const Tb710fuDpTiming &m = s->modes[idx];
+            if (s->activeTimingID == tid && s->activeColorID == cid && tb710fu_dp_dpu_is_active()) {
+                return kIOReturnSuccess;
+            }
+            printf("TB710FU ExtDisplay: setDigitalOutMode tid=0x%x -> %ux%u@%uHz\n",
+                   tid, m.h_active, m.v_active, m.refresh_hz);
+            if (!s->ensureScratchLocked(m.h_active, m.v_active)) return kIOReturnNoMemory;
+            s->releaseAllDirectSlotsLocked();
+            if (!tb710fu_dp_dpu_start(&m, s->scratchIova, s->scratchStride, true)) {
+                printf("TB710FU ExtDisplay: setDigitalOutMode DPU restart failed\n");
+                return kIOReturnError;
+            }
+            s->activeModeIdx = idx;
+            s->activeMode = m;
+            s->activeColorID = cid;
+            s->activeTimingID = tid;
+            s->activeWidth = m.h_active;
+            s->activeHeight = m.v_active;
+            s->installBootDimensions(m.h_active, m.v_active);
+            s->updateRefreshRateLocked(m.refresh_hz ? m.refresh_hz : 60u);
+            s->setProperty("DisplayWidth", m.h_active, 32);
+            s->setProperty("DisplayHeight", m.v_active, 32);
+            s->setProperty("DPColorModeId", cid, 32);
+            s->setProperty("DPTimingModeId", tid, 32);
+            __atomic_store_n(&gExtStats[1], m.h_active, __ATOMIC_RELAXED);
+            __atomic_store_n(&gExtStats[2], m.v_active, __ATOMIC_RELAXED);
+            __atomic_store_n(&gExtStats[4], tid, __ATOMIC_RELAXED);
+            s->armFallbackVsyncLocked();
+            return kIOReturnSuccess;
+        }, this, reinterpret_cast<void *>(static_cast<uintptr_t>(colorID)),
+           reinterpret_cast<void *>(static_cast<uintptr_t>(timingID)));
+    }
+
+    IOReturn getDotPitch(uint32_t *out) override {
+        if (out) *out = 0x00600060u;
+        return kIOReturnSuccess;
+    }
+    IOReturn setGammaTable(void *) override { return kIOReturnSuccess; }
+    IOReturn setColorRemapMode(uint32_t mode) override { colorRemapMode = mode; return kIOReturnSuccess; }
+    IOReturn getColorRemapMode(uint32_t *mode) override {
+        if (mode) *mode = colorRemapMode;
+        return kIOReturnSuccess;
+    }
+    IOReturn setNotifyTagMaskGated(uint32_t, void *, uint32_t) override { return kIOReturnSuccess; }
+    IOReturn supportedFrameInfo(uint32_t, uint32_t *, char *, uint32_t *) override { return kIOReturnUnsupported; }
+
+    IOReturn getDigitalModeBlock(task_t, uint32_t block, uint32_t offset,
+                                 const uint64_t *, uint32_t parameterCount,
+                                 uint8_t *output, size_t length) const override {
+        if (block != 65u) return kIOReturnUnsupported;
+        if (offset != 0u || parameterCount != 0u || !output || length != 44u) {
+            return kIOReturnBadArgument;
+        }
+        if (!connected) return kIOReturnNotReady;
+        uint32_t mode[11] = {0u, activeColorID ? activeColorID : kExtColorID, activeTimingID};
+        memcpy(output, mode, sizeof(mode));
+        return kIOReturnSuccess;
+    }
+
+    IOReturn swapSetColorMatrix(void *, uint32_t, uint32_t) override { return kIOReturnSuccess; }
+    IOReturn factoryPortal(void *, task_t) override { return kIOReturnUnsupported; }
+    IOReturn executeFactoryConfigurations() override { return kIOReturnSuccess; }
+
+    void getDisplayDimensions(uint32_t *width, uint32_t *height) override {
+        if (width) *width = activeWidth;
+        if (height) *height = activeHeight;
+    }
+
+    bool startHardware() override {
+        if (hardwareStarted) return true;
+        nanoseconds_to_absolutetime(1000000000ull / 60ull, &vsyncInterval);
+        installBootDimensions(activeWidth, activeHeight);
+
+        if (!pageList) {
+            pageList = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * kExtMaxPages));
+            if (!pageList) return false;
+        }
+
+        /* Install default fallback IOSurface in +kLegacyDefaultSurface */
+        OSObject *existingSurf = nullptr;
+        memcpy(&existingSurf, reinterpret_cast<const uint8_t *>(this) + kLegacyDefaultSurface, sizeof(existingSurf));
+        if (!existingSurf) {
+            OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot");
+            IOService *root = m ? IOService::waitForMatchingService(m, 0) : nullptr;
+            OSSafeReleaseNULL(m);
+            if (root) {
+                defaultSurface = native_legacy_default_surface_create(root, 1920u, 1080u);
+                root->release();
+                if (defaultSurface) {
+                    defaultSurface->retain();
+                    memcpy(reinterpret_cast<uint8_t *>(this) + kLegacyDefaultSurface,
+                           &defaultSurface, sizeof(defaultSurface));
+                }
+            }
+        }
+
+        /* Enable API power capability so WindowServer can drive external display power state */
+        reinterpret_cast<uint8_t *>(this)[kMacApiPowerOff] = 1u;
+
+        /* Standard 36-char UUID strictly distinct from internal display (keeps touch on internal panel) */
+        setProperty("IOMFBUUID", "7B710F00-4558-5444-5030-000000000001");
+        setProperty("external", kOSBooleanTrue);
+        setProperty("IOMFBDisableFlip", kOSBooleanFalse);
+        setProperty("NormalModeActive", kOSBooleanTrue);
+        setProperty("DPColorModeId", activeColorID, 32);
+        publishBaselineLimits();
+
+        hardwareStarted = true;
+        native_legacy_hotplug_notify(this, 0u);
+        printf("TB710FU ExtDisplay: startHardware ready (defaultSurf=%p)\n", defaultSurface);
+        return true;
+    }
+
+    void kickSwapQueue() override {
+        /* Called by IOMobileFramebufferLegacy on its own workLoop */
+        kickOnceLocked();
+    }
+
+    void completeCurrentSwap() override {
+        native_legacy_parent_complete_current_swap(this);
+    }
+
+    bool validateSwap(const OriginalLegacySwapRequest *request) override {
+        if (!request) {
+            __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gExtStats[7], 1u, __ATOMIC_RELAXED);
+            return false;
+        }
+        auto *bytes = reinterpret_cast<const uint8_t *>(request);
+        uint32_t updated = 0u, disabled = 0u, bgColor = 0u;
+        memcpy(&updated, bytes + kRequestMasks + 0, 4);
+        memcpy(&disabled, bytes + kRequestMasks + 4, 4);
+        memcpy(&bgColor, bytes + kRequestOptions + 0, 4);
+
+        if (native_legacy_blank_state(updated, disabled, bgColor)) {
+            __atomic_fetch_add(&gExtStats[5], 1u, __ATOMIC_RELAXED);
+            return true;
+        }
+        if (!native_legacy_single_layer_state(updated, disabled, bgColor)) {
+            __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gExtStats[7], 2u, __ATOMIC_RELAXED);
+            return false;
+        }
+        OSObject *surface = nullptr;
+        memcpy(&surface, bytes + kRequestSurfaces, sizeof(surface));
+        if (!surface) {
+            __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gExtStats[7], 3u, __ATOMIC_RELAXED);
+            return false;
+        }
+        const uint32_t fmt = native_legacy_surface_format(surface);
+        const uint32_t planes = native_legacy_surface_planes(surface);
+        if (planes > 1u || (fmt != kFormatBGRA && fmt != kFormatBGRAWide && fmt != kFormatRGhA)) {
+            __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gExtStats[7], (planes > 1u) ? 4u : 5u, __ATOMIC_RELAXED);
+            return false;
+        }
+        IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
+        const uint64_t sw = native_legacy_surface_width(surface);
+        const uint64_t sh = native_legacy_surface_height(surface);
+        const uint64_t stride = native_legacy_surface_stride(surface);
+        const uint64_t alloc = native_legacy_surface_allocation(surface);
+        if (!memory || !sw || !sh || sw > 3840ull || sh > 2160ull ||
+            !native_legacy_surface_bounds(static_cast<uint32_t>(sw), static_cast<uint32_t>(sh),
+                                          stride, alloc, memory->getLength())) {
+            __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gExtStats[7], 6u, __ATOMIC_RELAXED);
+            return false;
+        }
+        __atomic_fetch_add(&gExtStats[5], 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+
+    void create_default_fb_surface() override {
+        native_legacy_parent_create_default_surface(this);
+    }
+
+    bool getRefreshAttributes(uint64_t *out, bool flag) override {
+        if (!out) return false;
+        const bool ok = native_legacy_parent_refresh_attributes(this, out, flag);
+        const uint64_t rateFixed = static_cast<uint64_t>(vsyncHz ? vsyncHz : 60u) << 16;
+        out[0] = rateFixed;
+        out[1] = rateFixed;
+        out[2] = rateFixed;
+        return ok || true;
+    }
+
+    IOReturn setFrameInfoNotificationState(void *, bool) override { return kIOReturnSuccess; }
+
+    IOReturn doSwapInfoNotify(void *request, const void *blob) override {
+        auto *r = static_cast<unsigned char *>(request);
+        auto *info = static_cast<const ExtSwapInfo *>(blob);
+        if (!r || !info) return kIOReturnBadArgument;
+        uint32_t mask = 0u;
+        memcpy(&mask, r + kNotifyMask, 4);
+        uint64_t last = 0ull;
+        memcpy(&last, r + kNotifyLastTime, 8);
+        io_user_reference_t args[12] = {mask, info->swapID};
+        unsigned count = 2u;
+        for (unsigned word = 0u; word < 5u; ++word) {
+            if (!((mask >> word) & 1u)) continue;
+            const uint64_t value = (word == 1u) ? (info->words[0] - last) : info->words[word];
+            const unsigned need = (mask >> 31) ? 2u : 1u;
+            if (count + need > 12u) continue;
+            if (need == 2u) {
+                args[count++] = static_cast<uint32_t>(value);
+                args[count++] = value >> 32;
+            } else {
+                args[count++] = value;
+            }
+        }
+        memcpy(r + kNotifyLastTime, &info->words[0], 8);
+        io_user_reference_t ref[8];
+        memcpy(ref, r + kNotifyAsyncReference, sizeof(ref));
+        return ExtAsyncHelper::sendAsync(ref, kIOReturnSuccess, args, count, 0);
+    }
+
+    bool finfoSupportIOSharedQueue() override { return false; }
+    IOReturn collectCompletionReports(uint32_t, void *, uint32_t *, uint32_t) override { return kIOReturnUnsupported; }
+
+    IOReturn notifyCrcReady(uint32_t swapID) override {
+        auto *self = reinterpret_cast<unsigned char *>(this);
+        const unsigned char *swap = nullptr;
+        memcpy(&swap, self + kLegacyCurrentSwap, sizeof(swap));
+        uint32_t dropped = 0u;
+        if (swap) memcpy(&dropped, swap + kRequestDropReasons, 4);
+        if (!swap || dropped) return kIOReturnUnsupported;
+
+        const uint64_t nowTs = mach_absolute_time();
+        const uint64_t lastIrq = __atomic_load_n(&irqLastAbs, __ATOMIC_ACQUIRE);
+        const uint64_t shownTs = (lastIrq && lastIrq <= nowTs && nowTs - lastIrq < vsyncInterval * 2ull)
+            ? lastIrq : nowTs;
+        memcpy(self + kLegacySwapInfoTime, &shownTs, sizeof(shownTs));
+
+        ExtSwapInfo &info = swapInfo[swapInfoWrite];
+        info = {};
+        info.swapID = swapID;
+        memcpy(&info.words[0], self + kLegacySwapInfoTime, 8);
+        memcpy(&info.words[2], swap + kRequestSwapInfoA, 8);
+        uint32_t second = 0u;
+        memcpy(&second, swap + kRequestSwapInfoB, 4);
+        info.words[3] = second;
+
+        void *relbufHead = nullptr;
+        memcpy(&relbufHead, self + kRelbufClientsOffset, sizeof(relbufHead));
+        if (relbufHead && swapID) {
+            (void)native_legacy_relbufinfo_notify_dispatch(this, swapID, shownTs, shownTs);
+        }
+
+        uint16_t held = 0u;
+        memcpy(&held, self + kLegacySwapInfoHeld, 2);
+        if (held) {
+            swapInfoWrite = (swapInfoWrite + 1u) % kSwapInfoRing;
+            return kIOReturnSuccess;
+        }
+        for (; swapInfoRead != swapInfoWrite; swapInfoRead = (swapInfoRead + 1u) % kSwapInfoRing) {
+            native_legacy_swap_info_dispatch(this, &swapInfo[swapInfoRead]);
+        }
+        native_legacy_swap_info_dispatch(this, &info);
+        return kIOReturnSuccess;
+    }
+
+    bool cancelSwapsAfterTimeout() override {
+        if (swapInFlight) finishInflightSwapLocked();
+        return true;
+    }
+
+    int applyStateRequest(OriginalLegacyStateRequest *request, bool reqPowered) override {
+        const int rc = native_legacy_parent_apply_state_request(this, request, reqPowered);
+        if (rc == 0 && request && !request->skipPowered && !stopping) {
+            const bool wantOn = (request->powered != 0u);
+            if (powered != wantOn) {
+                powered = wantOn;
+                if (connected) {
+                    if (!wantOn) {
+                        if (fallbackVsyncTimer) fallbackVsyncTimer->cancelTimeout();
+                        if (scratchIova) {
+                            (void)tb710fu_dp_dpu_flip(scratchIova, scratchStride,
+                                                      activeWidth, activeHeight, true);
+                        }
+                        (void)tb710fu_dp_set_sink_power(false);
+                    } else {
+                        (void)tb710fu_dp_set_sink_power(true);
+                        armFallbackVsyncLocked();
+                        kickOnceLocked();
+                    }
+                }
+            }
+        }
+        return rc;
+    }
+
+#define NATIVE_EXT_LEAF(slot) \
+    __attribute__((noreturn)) void opaque##slot() override { \
+        panic("TB710FU ExtDisplay: unadopted legacy slot %u", slot); \
+    }
+    NATIVE_LEGACY_LEAVES(NATIVE_EXT_LEAF)
+#undef NATIVE_EXT_LEAF
+};
+
+/* Dynamic OSMetaClass binding to live 26C5035r IOMobileFramebufferLegacy */
+Tb710fuExternalDisplay::MetaClass Tb710fuExternalDisplay::gMetaClass;
+const OSMetaClass * const Tb710fuExternalDisplay::metaClass = &Tb710fuExternalDisplay::gMetaClass;
+const OSMetaClass * const Tb710fuExternalDisplay::superClass = &IOService::gMetaClass;
+Tb710fuExternalDisplay::Tb710fuExternalDisplay(const OSMetaClass *meta) : IOMobileFramebufferLegacy(meta) {}
+Tb710fuExternalDisplay::~Tb710fuExternalDisplay() {}
+const OSMetaClass *Tb710fuExternalDisplay::getMetaClass() const { return &gMetaClass; }
+Tb710fuExternalDisplay::MetaClass::MetaClass()
+    : OSMetaClass("Tb710fuExternalDisplay", native_tb710fu_legacy_parent(), sizeof(Tb710fuExternalDisplay)) {}
+OSDefineBasicStructors(Tb710fuExternalDisplay, IOMobileFramebufferLegacy)
+OSDefineOperatorMethods(Tb710fuExternalDisplay)
+
+extern "C" IOService *tb710fu_external_display_allocate(void) {
+    Tb710fuExternalDisplay *display = new Tb710fuExternalDisplay;
+    if (display) native_tb710fu_ext_adopt(display);
+    return display;
+}
+
+extern "C" void tb710fu_ext_display_stats(uint32_t out[12]) {
+    if (!out) return;
+    for (unsigned i = 0; i < 12u; ++i) {
+        out[i] = __atomic_load_n(&gExtStats[i], __ATOMIC_RELAXED);
+    }
+}
