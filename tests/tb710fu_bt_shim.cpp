@@ -141,5 +141,67 @@ int main() {
         for (auto b : disc) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
         assert(!shim.tickPhyTimeouts(25000000000ull));
     }
+    {
+        // 6. LE_Set_Event_Mask (0x2001) keeps both LE Data Length Change (bit 6 = 0x40)
+        //    and LE PHY Update Complete (bit 11 = 0x0800) enabled.
+        uint8_t mask[8] = {0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        shim.sanitizeStandardCmd(0x2001, mask, sizeof(mask));
+        assert((mask[0] & 0x40u) == 0x40u);
+        assert((mask[1] & 0x08u) == 0x08u);
+    }
+    {
+        // 7. LE_Set_Data_Length (0x2022) watchdog: synthesizes 14-byte LE Data Length Change
+        //    (27B / 328us) after 500ms at H4 frame boundary when controller never emits 0x3e/0x07.
+        shim.reset();
+        shim.curTimeNs = 30000000000ull;
+        uint8_t setDle[6] = {0x0e, 0x00, 0xfb, 0x00, 0x48, 0x08};
+        shim.sanitizeStandardCmd(0x2022, setDle, sizeof(setDle));
+        assert(!shim.tickPhyTimeouts(30400000000ull)); // before 500ms
+        shim.rxFramer.pos = 1;
+        assert(!shim.tickPhyTimeouts(30600000000ull)); // mid-frame blocked
+        shim.rxFramer.pos = 0;
+        assert(shim.tickPhyTimeouts(30600000000ull));
+        assert(shim.rxLen == 14u);
+        uint8_t syn[14] = {};
+        for (size_t i = 0; i < 14u; ++i) syn[i] = shim.rxBuf[(shim.rxHead + i) % sizeof(shim.rxBuf)];
+        assert(syn[0] == 0x04 && syn[1] == 0x3e && syn[2] == 0x0b && syn[3] == 0x07 &&
+               syn[4] == 0x0e && syn[5] == 0x00 &&
+               syn[6] == 0x1b && syn[7] == 0x00 && syn[8] == 0x48 && syn[9] == 0x01 &&
+               syn[10] == 0x1b && syn[11] == 0x00 && syn[12] == 0x48 && syn[13] == 0x01);
+        assert(!shim.tickPhyTimeouts(35000000000ull)); // never fires twice
+    }
+    {
+        // 8. Real LE Data Length Change (0x3e/0x07) cancels pending DLE watchdog.
+        shim.reset();
+        shim.curTimeNs = 40000000000ull;
+        uint8_t setDle[6] = {0x05, 0x00, 0xfb, 0x00, 0x48, 0x08};
+        shim.sanitizeStandardCmd(0x2022, setDle, sizeof(setDle));
+        const uint8_t realDle[14] = {
+            0x04, 0x3e, 0x0b, 0x07, 0x05, 0x00,
+            0xfb, 0x00, 0x48, 0x08, 0xfb, 0x00, 0x48, 0x08
+        };
+        for (auto b : realDle) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(!shim.tickPhyTimeouts(45000000000ull));
+    }
+    {
+        // 9. Non-zero Command Complete for 0x2022 expedites fallback immediately;
+        //    Disconnection Complete cancels a pending DLE watchdog.
+        shim.reset();
+        shim.curTimeNs = 50000000000ull;
+        uint8_t setDle1[6] = {0x06, 0x00, 0xfb, 0x00, 0x48, 0x08};
+        uint8_t setDle2[6] = {0x07, 0x00, 0xfb, 0x00, 0x48, 0x08};
+        shim.sanitizeStandardCmd(0x2022, setDle1, sizeof(setDle1));
+        shim.sanitizeStandardCmd(0x2022, setDle2, sizeof(setDle2));
+        // Disconnect handle 0x0007 -> cancels its fallback
+        const uint8_t disc7[] = {0x04, 0x05, 0x04, 0x00, 0x07, 0x00, 0x13};
+        for (auto b : disc7) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        // Error CC for handle 0x0006 -> expedites fallback without waiting 500ms
+        const uint8_t ccErr[] = {0x04, 0x0e, 0x06, 0x01, 0x22, 0x20, 0x1a, 0x06, 0x00};
+        for (auto b : ccErr) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(shim.tickPhyTimeouts(50001000000ull));
+        assert(shim.rxLen == 14u);
+        assert(shim.rxBuf[(shim.rxHead + 4u) % sizeof(shim.rxBuf)] == 0x06u);
+        assert(!shim.tickPhyTimeouts(55000000000ull));
+    }
     puts("BT shim PASS");
 }

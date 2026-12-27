@@ -526,14 +526,18 @@ bool switchDwc3Role(bool host)
 
     // Set PRTCAPDIR (1=Host, 2=Device) per mainline Linux dwc3 on SM8650
     // Set GSBUSCFG0[31:16] = 0xbbbb (cacheable AXI reqinfo for dma-coherent Host DMA).
+    // Set GUCTL1.RESUME_OPMODE_HS_HOST (bit 10) per Linux dwc3 core.c (>= 1.90a):
+    // without it, DWC3 corrupts HS CRC5 / termination after U3/L2 resume -> 0xe00002ed on hubs.
     if (host) {
         *gctl = (*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12);
         barrier();
         gbl.va[0x100 / 4] = (gbl.va[0x100 / 4] & 0x0000ffffu) | 0xbbbb0000u; // GSBUSCFG0: coherent AXI reqinfo
         gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14); // GUCTL: HSTINAUTORETRY
+        gbl.va[0x11c / 4] = gbl.va[0x11c / 4] | (1u << 10); // GUCTL1: RESUME_OPMODE_HS_HOST
         barrier();
         for (unsigned i = 0; i < 100 && (gbl.va[0x118 / 4] & 3u) != 1u; ++i) IODelay(100);
     } else {
+        gbl.va[0x11c / 4] = gbl.va[0x11c / 4] & ~(1u << 10);
         *gctl = (*gctl & ~(3u << 12)) | (2u << 12);
         barrier();
         for (unsigned poll = 0; poll < 100 && (gbl.va[0x118 / 4] & 3u); ++poll)
@@ -596,8 +600,11 @@ static uint64_t tb710fu_xhci_regRead64(void *, uint64_t base, uint32_t offset)
 static void tb710fu_xhci_regWrite32(void *, uint64_t base, uint32_t offset, uint32_t value)
 {
     const uint32_t pageOff = static_cast<uint32_t>((base + offset) & 0xfffu);
-    if (gXhciDboff != 0u && pageOff == ((gXhciDboff + 4u) & 0xfffu)) {
-        __atomic_fetch_add(&gDb1Count, 1u, __ATOMIC_RELAXED);
+    if (gXhciDboff != 0u) {
+        const uint32_t db1 = (gXhciDboff + 4u) & 0xfffu;
+        if (pageOff >= db1 && pageOff <= db1 + 28u && ((pageOff - db1) & 3u) == 0u) {
+            __atomic_fetch_add(&gDb1Count, 1u, __ATOMIC_RELAXED);
+        }
     }
     if (pageOff == 0x430u) {
         const uint32_t idx = __atomic_fetch_add(&gSsWriteCount, 1u, __ATOMIC_RELAXED);
@@ -1354,6 +1361,7 @@ static OtgRole enterHostMode()
             gbl.va[0x100 / 4] = (gsbusBefore & 0x0000ffffu) | 0xbbbb0000u;
             gbl.va[0x12c / 4] = guctlBefore | (1u << 14) |
                 (Usb3Phy::state.sparseControl ? kSparseControl : 0u);
+            gbl.va[0x11c / 4] = gbl.va[0x11c / 4] | (1u << 10); // GUCTL1: RESUME_OPMODE_HS_HOST (survives HCRST)
             barrier();
             if (Usb3Phy::state.sparseControl)
                 printf("TB710FU OTG: sparse post-xhci guctl=%08x\n", gbl.va[0x12c / 4]);
@@ -1517,7 +1525,7 @@ static constexpr uint32_t kSsEnumTraceTicks = 500;
 static constexpr uint32_t kSsEnumBudgetTicks = 15000;
 // A failed attempt rings slot 1 once; a successful one >= 10 times (v19).
 static constexpr uint32_t kSsEnumDoneDb = 4;
-static constexpr uint32_t kSsMaxResumes = 16;
+static constexpr uint32_t kSsMaxResumes = 64;
 static constexpr uint32_t kSsResumeGapTicks = 20;
 
 static void otgWorker(void *, wait_result_t)
@@ -1541,7 +1549,8 @@ static void otgWorker(void *, wait_result_t)
         uint32_t firstDbPort = 0, firstDbTick = 0, firstSuspendTick = 0;
         uint32_t resumeTick = 0, lastResumeTick = 0, resumeCount = 0;
         uint32_t enumerationTick = 0, prevPls = 0;
-        bool ssEnumerated = false;
+        bool ssSeen = false;
+        bool usb2Logged = false;
         uint32_t states = 0;
         uint32_t events = 0;
         while (gRoleWanted == gRoleApplied) {
@@ -1568,19 +1577,34 @@ static void otgWorker(void *, wait_result_t)
                     } else {
                         idleSamples = 0;
                     }
-                    // v16 saw the first descriptor fail ~200 ms after CCS. Sample the
-                    // next 500 ticks (mode 8: until enumerated, at most kSsEnumBudgetTicks)
-                    // without touching interrupt or transfer rings.
+                    // Decouple USB2 (p1) and USB3 (p2) attachment so a dual-speed USB-C hub
+                    // bringing up its USB2 hub first never skips SS U3-resume protection on p2.
                     if (gCableDetached) {
                         __atomic_store_n(&gSsGuard, 0u, __ATOMIC_RELEASE);
                         enumerationTicks = 0;
-                        ssEnumerated = false;
-                    } else if (Usb3Phy::state.guardEnumeration && ssEnumerated && !enumerating &&
-                               ((p2 >> 5) & 15u) == 3u) {
-                        // Match USB2 Port 1 behavior: keep an enumerated SS device in U0 so
-                        // post-enumeration SCSI INQUIRY/MODE_SENSE and fskit mount never hit
-                        // a 10 s U3 wake timeout.
-                        (void)resumeEarlySs(gXhciRegs.va + (cap + 0x410u) / 4u);
+                        ssSeen = false;
+                        usb2Logged = false;
+                    } else {
+                        if (!(p2 & 1u)) {
+                            ssSeen = false;
+                        } else if (!ssSeen) {
+                            ssSeen = true;
+                            initialDb = __atomic_load_n(&gDb1Count, __ATOMIC_RELAXED);
+                            initialIrq = __atomic_load_n(&gOtgIrqCount, __ATOMIC_RELAXED);
+                            __atomic_store_n(&gSsBlocked, 0u, __ATOMIC_RELAXED);
+                            __atomic_store_n(&gSsGuard, Usb3Phy::state.guardEnumeration ? 1u : 0u, __ATOMIC_RELEASE);
+                            enumerationTicks = Usb3Phy::state.guardEnumeration ? kSsEnumBudgetTicks
+                                                                               : kSsEnumTraceTicks;
+                            enumerationTick = prevPls = 0;
+                            resumeTick = lastResumeTick = resumeCount = 0;
+                            printf("TB710FU OTG: SS port connected p1=%08x p2=%08x -> arming guard=%u\n",
+                                   p1, p2, Usb3Phy::state.guardEnumeration ? 1u : 0u);
+                        } else if (Usb3Phy::state.guardEnumeration && !enumerating &&
+                                   ((p2 >> 5) & 15u) == 3u) {
+                            // Keep an active SS port/hub in U0 so post-enumeration SCSI/hub I/O
+                            // never stalls on a U3 wake timeout.
+                            (void)resumeEarlySs(gXhciRegs.va + (cap + 0x410u) / 4u);
+                        }
                     }
                     if (enumerating && !gCableDetached) {
                         enumerationStates |= 1u << ((p2 >> 5) & 15u);
@@ -1591,31 +1615,30 @@ static void otgWorker(void *, wait_result_t)
                         const uint32_t dbDelta = db - initialDb;
                         const uint32_t tick = ++enumerationTick;
                         const uint32_t pls = (p2 >> 5) & 15u;
-                        const bool suspendEdge = pls == 3u && prevPls != 3u;
+                        const bool suspendWake = pls == 3u &&
+                            (prevPls != 3u || (resumeCount > 0u && tick - lastResumeTick >= 100u));
                         prevPls = pls;
                         if (db != initialDb && firstDbTick == 0) {
                             firstDbTick = tick;
                             firstDbPort = p2;
                         }
-                        if (!firstSuspendTick && ((p2 >> 5) & 15u) == 3u)
+                        if (!firstSuspendTick && pls == 3u)
                             firstSuspendTick = tick;
-                        // A failed attempt is retried by AppleUSBHostPort (new Address
-                        // Device) and hits the same early U3. Keep resuming until the
-                        // device has enumerated (several EP0 doorbells), rate-limited.
-                        // Edge-triggered so a port Apple keeps suspended between attempts
-                        // does not consume the budget.
-                        if (Usb3Phy::state.guardEnumeration && dbDelta < kSsEnumDoneDb &&
-                            resumeCount < kSsMaxResumes && suspendEdge &&
+                        // Resume any U3 entry during the enumeration window regardless of Slot 1
+                        // doorbell activity (a dual-speed hub rings Slot 1 for USB2 while USB3
+                        // enumerates on Slot 2).
+                        if (Usb3Phy::state.guardEnumeration &&
+                            resumeCount < kSsMaxResumes && suspendWake &&
                             (!resumeCount || tick - lastResumeTick >= kSsResumeGapTicks) &&
                             resumeEarlySs(gXhciRegs.va + (cap + 0x410u) / 4u)) {
                             if (!resumeCount) resumeTick = tick;
                             lastResumeTick = tick;
                             ++resumeCount;
                         }
-                        // Enumerated: stop 1 ms sampling and arm steady-state U0 keep-awake.
-                        if (dbDelta >= kSsEnumDoneDb) {
-                            ssEnumerated = true;
-                            if (tick >= kSsEnumTraceTicks) enumerationTicks = 1;
+                        // Leave 1 ms loop once past 3 s of clean U0 with active doorbells;
+                        // steady-state 500 ms keep-awake continues above.
+                        if (dbDelta >= kSsEnumDoneDb && pls == 0u && tick >= 3000u) {
+                            enumerationTicks = 1;
                         }
                         --enumerationTicks;
                         const bool report = !enumerationTicks ||
@@ -1640,22 +1663,16 @@ static void otgWorker(void *, wait_result_t)
                     if (trace && !gCableDetached) {
                         states |= 1u << ((p2 >> 5) & 15u);
                         events |= p2 & 0x00fe0003u;
-                        if (++samples == 200 || ((p1 | p2) & 1u)) {
+                        if ((p1 & 1u) && !usb2Logged) {
+                            usb2Logged = true;
+                            printf("TB710FU OTG: USB2 port connected at sample=%u ports=%08x/%08x (keeping SS watch)\n",
+                                   samples, p1, p2);
+                        }
+                        if (++samples == 200 || (p2 & 1u)) {
                             const uint32_t wc = __atomic_load_n(&gSsWriteCount, __ATOMIC_RELAXED);
                             printf("TB710FU OTG: USB3 training samples=%u plsMask=%04x events=%08x ports=%08x/%08x p2w=%u(%08x,%08x,%08x,%08x)\n",
                                    samples, states, events, p1, p2, wc,
                                    gSsWrites[0], gSsWrites[1], gSsWrites[2], gSsWrites[3]);
-                            if (p2 & 1u) {
-                                initialDb = __atomic_load_n(&gDb1Count, __ATOMIC_RELAXED);
-                                initialIrq = __atomic_load_n(&gOtgIrqCount, __ATOMIC_RELAXED);
-                                __atomic_store_n(&gSsBlocked, 0u, __ATOMIC_RELAXED);
-                                __atomic_store_n(&gSsGuard, Usb3Phy::state.guardEnumeration ? 1u : 0u, __ATOMIC_RELEASE);
-                                enumerationTicks = Usb3Phy::state.guardEnumeration ? kSsEnumBudgetTicks
-                                                                                   : kSsEnumTraceTicks;
-                                enumerationTick = prevPls = 0;
-                                resumeTick = lastResumeTick = resumeCount = 0;
-                                ssEnumerated = false;
-                            }
                             samples = 200;
                         } else if (samples % 50u) {
                             continue;
