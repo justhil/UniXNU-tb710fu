@@ -90,6 +90,7 @@ constexpr uint32_t kLayerBitLm4      = 1u << 4;    /* lm_tbl[LM_4] = 4 */
 
 /* INTF_0 registers (verified against mainline dpu_hw_intf.c) */
 constexpr uint32_t kIntfTimingEn     = 0x000u;
+constexpr uint32_t kIntfConfig       = 0x004u;
 constexpr uint32_t kIntfHsyncCtl     = 0x008u;
 constexpr uint32_t kIntfVsyncPerF0   = 0x00cu;
 constexpr uint32_t kIntfVsyncPwF0    = 0x014u;
@@ -103,9 +104,17 @@ constexpr uint32_t kIntfBorderColor  = 0x044u;
 constexpr uint32_t kIntfUnderflowClr = 0x048u;
 constexpr uint32_t kIntfHsyncSkew    = 0x04cu;
 constexpr uint32_t kIntfPolarityCtl  = 0x050u;
+constexpr uint32_t kIntfConfig2      = 0x060u;
+constexpr uint32_t kIntfDispDataHctl = 0x064u;
+constexpr uint32_t kIntfActDataHctl  = 0x068u;
+constexpr uint32_t kIntfPanelFormat  = 0x090u;
 constexpr uint32_t kIntfFrameLineEn  = 0x0a8u;
 constexpr uint32_t kIntfFrameCount   = 0x0acu;
 constexpr uint32_t kIntfMux          = 0x25cu;
+constexpr uint32_t kIntfCfgActiveH   = 1u << 29;
+constexpr uint32_t kIntfCfgActiveV   = 1u << 30;
+constexpr uint32_t kIntfCfg2DataHctl = 1u << 4;
+constexpr uint32_t kIntfFmtRgb888    = 0x213fu; /* BPC8 RGB | 0x21 << 8 per dpu_hw_intf.c */
 
 struct State {
     MmioRegion dpu;
@@ -330,29 +339,44 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     wr(kLm4 + kLmBlend0Op, blendOp);
     wr(kLm4 + kLmBlend0ConstAlp, blendAlp);
 
-    /* 3. Program INTF_0 timing engine (INTF_MUX=4 binds PP_4 -> INTF_0) */
+    /* 3. Program INTF_0 timing engine matching mainline dpu_hw_intf.c (dp_intf=true):
+     *    - INTF_MUX = 4 binds PINGPONG_4 -> INTF_0
+     *    - display_v_start/end shift by hStart / -hFront
+     *    - ACTIVE_H/V window and ACTIVE_H/V_EN set
+     *    - INTF_PANEL_FORMAT = RGB888 (0x213f)
+     *    - INTF_CONFIG2 = DATA_HCTL_EN + DISPLAY_DATA_HCTL (DPU >= 5.0)
+     *    - INTF_FRAME_LINE_COUNT_EN = 0x3 */
     const uint32_t hTotal = hActive + hBlank;
     const uint32_t vTotal = vActive + vBlank;
     const uint32_t hBack = (hBlank > hFront + hSync) ? (hBlank - hFront - hSync) : 16u;
     const uint32_t vBack = (vBlank > vFront + vSync) ? (vBlank - vFront - vSync) : 4u;
     const uint32_t hStart = hSync + hBack;
     const uint32_t vStart = vSync + vBack;
+    const uint32_t dispVStart = vStart * hTotal + hStart;
+    const uint32_t dispVEnd = (vStart + vActive) * hTotal - 1u - hFront;
+    const uint32_t dispHctl = ((hStart + hActive - 1u) << 16) | hStart;
 
     wr(kIntf0 + kIntfMux, (rd(kIntf0 + kIntfMux) & ~0xfu) | kPp4MuxIdx); /* PP_4 -> INTF_0 */
     wr(kIntf0 + kIntfHsyncCtl, (hTotal << 16) | hSync);
     wr(kIntf0 + kIntfVsyncPerF0, vTotal * hTotal);
     wr(kIntf0 + kIntfVsyncPwF0, vSync * hTotal);
-    wr(kIntf0 + kIntfDispVStartF0, vStart * hTotal);
-    wr(kIntf0 + kIntfDispVEndF0, (vStart + vActive) * hTotal - 1u);
-    wr(kIntf0 + kIntfActVStartF0, 0u);
-    wr(kIntf0 + kIntfActVEndF0, 0u);
-    wr(kIntf0 + kIntfDispHctl, ((hStart + hActive - 1u) << 16) | hStart);
-    wr(kIntf0 + kIntfActHctl, 0u);
+    wr(kIntf0 + kIntfDispHctl, dispHctl);
+    wr(kIntf0 + kIntfDispVStartF0, dispVStart);
+    wr(kIntf0 + kIntfDispVEndF0, dispVEnd);
+    wr(kIntf0 + kIntfActHctl, dispHctl);
+    wr(kIntf0 + kIntfActVStartF0, dispVStart);
+    wr(kIntf0 + kIntfActVEndF0, dispVEnd);
     wr(kIntf0 + kIntfBorderColor, 0u);
     wr(kIntf0 + kIntfUnderflowClr, 0u);
     wr(kIntf0 + kIntfHsyncSkew, 0u);
     wr(kIntf0 + kIntfPolarityCtl, (hSyncNeg ? 1u : 0u) | (vSyncNeg ? 2u : 0u));
-    wr(kIntf0 + kIntfFrameLineEn, 1u);
+    wr(kIntf0 + kIntfFrameLineEn, 3u);
+    wr(kIntf0 + kIntfConfig, (rd(kIntf0 + kIntfConfig) & ~(kIntfCfgActiveH | kIntfCfgActiveV)) |
+                             kIntfCfgActiveH | kIntfCfgActiveV);
+    wr(kIntf0 + kIntfPanelFormat, kIntfFmtRgb888);
+    wr(kIntf0 + kIntfConfig2, kIntfCfg2DataHctl);
+    wr(kIntf0 + kIntfDispDataHctl, dispHctl);
+    wr(kIntf0 + kIntfActDataHctl, 0u);
 
     /* 4. Bind SSPP_DMA2 -> LM_4 DPU_STAGE_0 (mix_ext=2 in CTL_LAYER_EXT2(LM_4)[3:0]),
      *    set DPU 10.0 active registers (FETCH_PIPE_ACTIVE, PIPE_ACTIVE, LAYER_ACTIVE)

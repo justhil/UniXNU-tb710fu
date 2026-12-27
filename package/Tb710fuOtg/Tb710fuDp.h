@@ -777,6 +777,9 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     wr(kP0 + kRegTpgMainCtrl, 0u);
     wr(kP0 + kRegBistEnable, 0u);
 
+    /* Also check whether the user changed mode while already trained: send a clean
+     * 0x00 -> 0x80 STATE_CTRL edge after resetting P0 so DP0 latches the new timing. */
+    wr(kLink + kRegStateCtrl, 0x00u);
     if (enableBist) {
         /* Exact mainline dp_panel.c:msm_dp_panel_tpg_enable() formulas, F1 clears,
          * polarity=0, and register write order. */
@@ -1108,6 +1111,8 @@ static int dpModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
     if (val < 0 || val > 2) return 22;
     IOLockLock(gDp.lock);
     gDp.forceMode = val;
+    gDp.hpdIrq = 0u;
+    gDp.retrainReq = true; /* clean retrain guarantees 0 -> 0x80 edge and fresh sink timing lock */
     gDp.workPending = true;
     IOLockWakeup(gDp.lock, &gDp.workPending, false);
     IOLockUnlock(gDp.lock);
