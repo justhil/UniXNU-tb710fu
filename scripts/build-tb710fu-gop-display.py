@@ -275,6 +275,10 @@ extern "C" bool tb710fu_dpu_ubwc_get_slot_any(unsigned,uint32_t *,uint32_t *,uin
 extern "C" void tb710fu_dpu_ubwc_try_mark_written(unsigned,uint64_t,uint32_t,uint32_t,uint32_t);
 extern "C" uint32_t tb710fu_dpu_ubwc_static_ctrl(void);
 extern "C" void tb710fu_dpu_ubwc_note_flip(bool,uint32_t);
+extern "C" bool tb710fu_panel_switch_busy(void);
+extern "C" bool tb710fu_panel_flip_enter(void);
+extern "C" void tb710fu_panel_flip_leave(void);
+extern "C" void tb710fu_dpu_note_live_frame(uint32_t,uint32_t,uint32_t,uint32_t,bool,uint32_t,uint32_t,uint32_t,uint32_t);
 struct NativeAdrenoSurfaceFenceInfo {{uint32_t global_submitted,global_retired,ring_done[2],surf_target[2],recovery_epoch,detail_state,flags;}};
 extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo *) __attribute__((weak_import));
 extern "C" void native_adreno_register_display_wake(void (*)(void *),void *) __attribute__((weak_import));
@@ -1505,6 +1509,13 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        tbUbwcActive=false;\n'
          '    }\n'
          '    void flip(uint32_t iova,uint32_t stride,uint32_t sx=0,uint32_t sy=0,uint32_t sw=0,uint32_t sh=0,int slotIdx=-1) {\n'
+         '        // Serialize against HFP-DFPS mode switches so CTL_0 (0x15018) never collides.\n'
+         '        bool entered=false;\n'
+         '        for(unsigned w=0;w<1400u;++w) {\n'
+         '            if(tb710fu_panel_flip_enter()){entered=true;break;}\n'
+         '            IODelay(25);\n'
+         '        }\n'
+         '        if(!entered) return;\n'
          '        // Snapshot both dual-DSI INTF frame counters before CTL_FLUSH so latch\n'
          '        // completion proves both DSI0 (left) and DSI1 (right) stepped past this flip.\n'
          '        tbFlipFrame[0]=mdp[0x350acu/4u];\n'
@@ -1513,12 +1524,13 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        shownStride=stride;\n'
          '        uint32_t fw=0,fh=0;getDisplayDimensions(&fw,&fh);\n'
          '        const bool scaled=(sw && sh && (sx!=0 || sy!=0 || sw!=fw || sh!=fh));\n'
-         '        uint32_t uIova=0,uPixOff=0,uPixPitch=0,uFlagPitch=0;\n'
+         '        uint32_t uIova=0,uPixOff=0,uPixPitch=0,uFlagPitch=0,uCtrlOut=0;\n'
          '        const bool useUbwc=(slotIdx>=0 && !scaled && tbVigSavedCount==4u &&\n'
          '            tb710fu_dpu_ubwc_get_slot(unsigned(slotIdx),&uIova,&uPixOff,&uPixPitch,&uFlagPitch,nullptr,nullptr,nullptr));\n'
          '        if(useUbwc) {\n'
          '            if(tbScaledActive) tbRestoreVigScaling();\n'
          '            const uint32_t uCtrl=tb710fu_dpu_ubwc_static_ctrl();\n'
+         '            uCtrlOut=uCtrl;\n'
          '            uint32_t errStatus=0;\n'
          '            for(unsigned i=0;i<4u;++i) {\n'
          '                const TbVigSaved &v=tbVigSaved[i];\n'
@@ -1550,6 +1562,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '        for(unsigned c=0;c<tbDirectCtlCount;++c) mdp[tbDirectCtlFlush[c]/4u]=tbDirectFlushMask;\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
+         '        tb710fu_panel_flip_leave();\n'
+         '        tb710fu_dpu_note_live_frame(useUbwc?uIova:iova,stride,fw,fh,useUbwc,uPixOff,uPixPitch,uFlagPitch,uCtrlOut);\n'
          '    }\n'),
         ('        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n',
          '        if(!tbDirectLatchReady() && ns<50000000ull){latchTimer->setTimeoutUS(150);return;}\n'),

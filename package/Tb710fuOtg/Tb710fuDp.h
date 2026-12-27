@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include "Tb710fuWcd939x.h"
 #include "Tb710fuDpPhy.h"
 #include "Tb710fuDpScanout.h"
 
@@ -547,6 +548,7 @@ static void runBringupLocked() {
                 wr(kLink + kRegMainlinkCtrl, 0u);
             }
             DpPhy::powerOff();
+            (void)Wcd939x::configure(gDp.orientation == 1u, false, true);
             gDp.stage = 0;
             gDp.lastErr = 0;
             gDp.edidValid = false;
@@ -571,6 +573,12 @@ static void runBringupLocked() {
     const bool reverse = (gDp.orientation == 1u);
     /* Pin assignment C(3)/E(5) = 4 lanes DP-only; D(4)/F(6) = 2 lanes USB3+DP */
     const bool dpOnly4Lane = (gDp.muxCtrl == 2u) || (gDp.pinAssignment == 3u) || (gDp.pinAssignment == 5u);
+
+    /* Route Type-C SBU1/SBU2 to DP AUXP/AUXM on the WCD939x USBSS switch (i2c@a8c000 @ 0x0e). */
+    if (!Wcd939x::configure(reverse, true, !dpOnly4Lane)) {
+        printf("TB710FU DP: WCD939x SBU switch failed rc=%d err=%x (continuing to probe AUX)\n",
+               Wcd939x::gWcd.lastRc, Wcd939x::gWcd.lastErrStatus);
+    }
 
     if (!DpPhy::initAux(reverse, dpOnly4Lane)) {
         gDp.stage = -2;
@@ -663,16 +671,19 @@ static void dpWorker(void *, wait_result_t) {
 }
 
 static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[448];
+    char buf[512];
     IOLockLock(gDp.lock);
     snprintf(buf, sizeof(buf),
              "stage=%d err=%d hw=0x%08x alt=(cnt=%u port=%u orient=%u mux=%u svid=0x%04x pin=%u hpd=%u irq=%u) "
+             "wcd=(rc=%d err=%x aux=%d usb=%d) "
              "phy=(aux=%d pll=%d dp4=%d) dpcd=(%02x,%02x,%02x) "
              "edid=(ok=%d name=%s mode=%ux%u@%u pclk=%ukHz) "
-             "link=(%ux%uMbps sw=%u pre=%u) bist=%d scanout=(en=%d active=%d frames=%u fb=%ux%u)",
+             "link=(%ux%uMbps sw=%u pre=%u) bist=%d scanout=(en=%d active=%d frames=%u flips=%u errs=%u fb=%ux%u)",
              gDp.stage, gDp.lastErr, gDp.hwVersion,
              gDp.altNotifyCount, gDp.port, gDp.orientation, gDp.muxCtrl, gDp.svid,
              gDp.pinAssignment, gDp.hpdState, gDp.hpdIrq,
+             Wcd939x::gWcd.lastRc, Wcd939x::gWcd.lastErrStatus,
+             Wcd939x::gWcd.auxEnabled ? 1 : 0, Wcd939x::gWcd.usbEnabled ? 1 : 0,
              DpPhy::gPhy.auxReady ? 1 : 0, DpPhy::gPhy.pllReady ? 1 : 0, DpPhy::gPhy.dpOnly4Lane ? 1 : 0,
              gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2],
              gDp.edidValid ? 1 : 0, gDp.monitorName[0] ? gDp.monitorName : "none",
@@ -680,7 +691,8 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              gDp.trainedLanes, gDp.trainedRateMbps, gDp.swingLvl, gDp.preLvl,
              gDp.bistActive ? 1 : 0,
              gDp.scanoutWanted ? 1 : 0, gDp.scanoutActive ? 1 : 0,
-             DpScanout::frameCount(), DpScanout::gScanout.fbW, DpScanout::gScanout.fbH);
+             DpScanout::frameCount(), DpScanout::gScanout.liveFlips, DpScanout::gScanout.dma2Errs,
+             DpScanout::gScanout.fbW, DpScanout::gScanout.fbH);
     IOLockUnlock(gDp.lock);
     return sysctl_handle_string(oid, buf, sizeof(buf), req);
 }

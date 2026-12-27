@@ -221,6 +221,8 @@ uint32_t gPerfWiLevel[kDomains] = {};
 uint32_t gPerfUiLevel[kDomains] = {};
 uint32_t gPerfInLevel[kDomains] = {};
 uint32_t gPerfIdleKnee[kDomains] = {};
+uint32_t gPerfUiIdleKnee[kDomains] = {};
+unsigned gPerfUiIdleKneePct = 55u;
 uint32_t gScreenOffCached = 0;
 uint32_t gFramingCached = 0;
 uint64_t gWiActiveEnd = 0;
@@ -820,7 +822,7 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
         } else if (active) {
             want = __atomic_load_n(&gPerfUiLevel[d], __ATOMIC_RELAXED);
         } else {
-            want = __atomic_load_n(&gPerfIdleKnee[d], __ATOMIC_RELAXED);
+            want = __atomic_load_n(&gPerfUiIdleKnee[d], __ATOMIC_RELAXED);
         }
     } else if (cls == PERFCONTROL_CLASS_USER_INITIATED) {
         want = __atomic_load_n(active ? &gPerfInLevel[d] : &gPerfIdleKnee[d], __ATOMIC_RELAXED);
@@ -1087,6 +1089,7 @@ void governorThread(void *, wait_result_t) {
                 __atomic_store_n(&gPerfUiLevel[d], (l.count - 1) * 65u / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfInLevel[d], (l.count - 1) * 65u / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfIdleKnee[d], (l.count - 1) * 35u / 100u, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfUiIdleKnee[d], (l.count - 1) * gPerfUiIdleKneePct / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfDomainReady[d], 1u, __ATOMIC_RELEASE);
                 newlyReady |= deferred & (1u << d);
             }
@@ -1422,6 +1425,10 @@ extern "C" void tb710fu_cpufreq_start(void) {
     PE_parse_boot_argn("tb710fu-cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     PE_parse_boot_argn("tb710fu-cpufreq-frame-pct", &framePct, sizeof(framePct));
     PE_parse_boot_argn("tb710fu-cpufreq-turbo", &gTurboOppEnabled, sizeof(gTurboOppEnabled));
+    unsigned uiIdleKneePct = gPerfUiIdleKneePct;
+    if (PE_parse_boot_argn("tb710fu-cpufreq-idle-knee", &uiIdleKneePct, sizeof(uiIdleKneePct))) {
+        gPerfUiIdleKneePct = uiIdleKneePct > 100u ? 100u : uiIdleKneePct;
+    }
 
     gMode = mode;
     gCapKHz = capMHz * 1000u;

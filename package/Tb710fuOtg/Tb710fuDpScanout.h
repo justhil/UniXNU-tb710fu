@@ -1,18 +1,25 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
- * TB710FU (SM8650) DPU 10.0 INTF_0 -> mdss_dp0 mirror scanout pipeline.
+ * TB710FU (SM8650) DPU 10.0 INTF_0 -> mdss_dp0 live mirror scanout pipeline.
  *
- * Uses strictly non-overlapping DPU blocks from the internal dual-DSI panel:
+ * Uses strictly non-overlapping DPU blocks from the internal dual-DSI panel
+ * (verified against Linux mainline dpu_10_0_sm8650.h, dpu_hw_ctl.c, dpu_hw_intf.c):
  *   Internal panel: CTL_0 (0x15000), LM_0/1 (0x44000/0x45000), PP_0/1 (0x69000/0x6a000),
- *                   INTF_1/2 (0x35000/0x36000), SSPP_VIG0/DMA0 (0x4000/0x24000).
+ *                   INTF_1/2 (0x35000/0x36000), SSPP_VIG0..3 (0x4000..0xa000).
  *   External DP0:   CTL_2 (0x17000), LM_2 (0x46000), PP_2 (0x6b000),
  *                   INTF_0 (0x34000), SSPP_DMA2 (0x28000).
  *
- * Reads the live console framebuffer from PE_current_console(&video) and mirrors
- * it (centered/cropped if monitor resolution differs from 3200x2000) to INTF_0.
+ * Hooks tb710fu_dpu_set_dp_mirror() so every internal dpu-scanout=2 flip updates
+ * SSPP_DMA2 + CTL_2 in lockstep (supporting both linear and UBWC 4.0 frames),
+ * falling back to PE_current_console() until the first live frame arrives.
  */
 #pragma once
 
 #include <pexpert/pexpert.h>
+
+typedef void (*Tb710fuDpFlipFn)(uint32_t iova, uint32_t stride, uint32_t fw, uint32_t fh,
+                                bool ubwc, uint32_t uPixOff, uint32_t uPixPitch,
+                                uint32_t uFlagPitch, uint32_t uCtrl);
+extern "C" void tb710fu_dpu_set_dp_mirror(Tb710fuDpFlipFn fn) __attribute__((weak_import));
 
 namespace DpScanout {
 
@@ -23,7 +30,6 @@ constexpr uint32_t kDpuBytes = 0x8f000u;
 constexpr uint32_t kSsppVig0  = 0x04000u;
 constexpr uint32_t kSsppDma0  = 0x24000u;
 constexpr uint32_t kSsppDma2  = 0x28000u;
-constexpr uint32_t kCtl0      = 0x15000u;
 constexpr uint32_t kCtl2      = 0x17000u;
 constexpr uint32_t kIntf0     = 0x34000u;
 constexpr uint32_t kLm0       = 0x44000u;
@@ -36,10 +42,14 @@ constexpr uint32_t kSsppSrcXy        = 0x008u;
 constexpr uint32_t kSsppOutSize      = 0x00cu;
 constexpr uint32_t kSsppOutXy        = 0x010u;
 constexpr uint32_t kSsppSrc0Addr     = 0x014u;
+constexpr uint32_t kSsppSrc2Addr     = 0x01cu;
 constexpr uint32_t kSsppSrcYstride0  = 0x024u;
+constexpr uint32_t kSsppSrcYstride1  = 0x028u;
 constexpr uint32_t kSsppSrcFormat    = 0x030u;
 constexpr uint32_t kSsppUnpackPat    = 0x034u;
 constexpr uint32_t kSsppSrcOpMode    = 0x038u;
+constexpr uint32_t kSsppUbwcCtrl     = 0x044u;
+constexpr uint32_t kSsppErrStatus    = 0x138u;
 
 /* Layer Mixer registers */
 constexpr uint32_t kLmOpMode         = 0x000u;
@@ -49,19 +59,27 @@ constexpr uint32_t kLmBorderColor1   = 0x010u;
 constexpr uint32_t kLmBlend0Op       = 0x020u;
 constexpr uint32_t kLmBlend0ConstAlp = 0x024u;
 
-/* CTL registers (DPU 5.0+ ACTIVE_CFG layout) */
+/* CTL registers (verified against mainline dpu_hw_ctl.c for DPU >= 7.0 / 10.0) */
 constexpr uint32_t kCtlLayer2        = 0x008u;
-constexpr uint32_t kCtlTop           = 0x010u;
+constexpr uint32_t kCtlTop           = 0x014u;
 constexpr uint32_t kCtlFlush         = 0x018u;
 constexpr uint32_t kCtlStart         = 0x01cu;
 constexpr uint32_t kCtlLayer2Ext     = 0x048u;
 constexpr uint32_t kCtlLayer2Ext2    = 0x078u;
 constexpr uint32_t kCtlLayer2Ext3    = 0x0a8u;
-constexpr uint32_t kCtlFetchPipeAct  = 0x0e0u;
 constexpr uint32_t kCtlIntfActive    = 0x0f4u;
+constexpr uint32_t kCtlFetchPipeAct  = 0x0fcu;
 constexpr uint32_t kCtlIntfFlush     = 0x110u;
 
-/* INTF_0 registers */
+constexpr uint32_t kCtlTopDefaultGrp = 0xfu << 28; /* CTL_DEFAULT_GROUP_ID << 28 */
+constexpr uint32_t kCtlBorderOut     = 1u << 24;   /* CTL_MIXER_BORDER_OUT */
+constexpr uint32_t kCtlFlushLm2      = 1u << 8;
+constexpr uint32_t kCtlFlushCtl      = 1u << 17;
+constexpr uint32_t kCtlFlushDma2     = 1u << 24;   /* SSPP_DMA2 (NOT BIT(13) which is DMA4!) */
+constexpr uint32_t kCtlFlushIntf     = 1u << 31;
+constexpr uint32_t kCtlFlushMask     = kCtlFlushDma2 | kCtlFlushLm2 | kCtlFlushCtl | kCtlFlushIntf;
+
+/* INTF_0 registers (verified against mainline dpu_hw_intf.c) */
 constexpr uint32_t kIntfTimingEn     = 0x000u;
 constexpr uint32_t kIntfHsyncCtl     = 0x008u;
 constexpr uint32_t kIntfVsyncPerF0   = 0x00cu;
@@ -72,16 +90,18 @@ constexpr uint32_t kIntfActVStartF0  = 0x02cu;
 constexpr uint32_t kIntfActVEndF0    = 0x034u;
 constexpr uint32_t kIntfDispHctl     = 0x03cu;
 constexpr uint32_t kIntfActHctl      = 0x040u;
-constexpr uint32_t kIntfBorderColor  = 0x048u;
-constexpr uint32_t kIntfUnderflowClr = 0x04cu;
+constexpr uint32_t kIntfBorderColor  = 0x044u;
+constexpr uint32_t kIntfUnderflowClr = 0x048u;
+constexpr uint32_t kIntfHsyncSkew    = 0x04cu;
 constexpr uint32_t kIntfPolarityCtl  = 0x050u;
+constexpr uint32_t kIntfFrameLineEn  = 0x0a8u;
 constexpr uint32_t kIntfFrameCount   = 0x0acu;
-constexpr uint32_t kIntfMux          = 0x250u;
+constexpr uint32_t kIntfMux          = 0x25cu;
 
 struct State {
     MmioRegion dpu;
     bool mapped;
-    bool active;
+    volatile uint32_t active;
     uint32_t fbW;
     uint32_t fbH;
     uint32_t fbStride;
@@ -90,12 +110,23 @@ struct State {
     uint32_t outH;
     uint32_t srcFmt;
     uint32_t unpackPat;
+    uint32_t vigOpMode;
+    uint32_t vigUbwcCtrl;
+    uint32_t dma2Errs;
+    volatile uint32_t liveFlips;
+    volatile uint32_t inFlip;
 };
 
 static State gScanout = {};
 
 static inline uint32_t rd(uint32_t off) { return gScanout.dpu.va[off / 4u]; }
 static inline void wr(uint32_t off, uint32_t v) { gScanout.dpu.va[off / 4u] = v; barrier(); }
+
+static inline uint32_t swapRBUnpack(uint32_t pat) {
+    const uint32_t b0 = pat & 0xffu;
+    const uint32_t b2 = (pat >> 16) & 0xffu;
+    return (pat & 0xff00ff00u) | (b2) | (b0 << 16);
+}
 
 static bool ensureMapped() {
     if (gScanout.mapped) return true;
@@ -105,17 +136,78 @@ static bool ensureMapped() {
 }
 
 static uint32_t frameCount() {
-    if (!gScanout.mapped || !gScanout.active) return 0u;
+    if (!gScanout.mapped || !__atomic_load_n(&gScanout.active, __ATOMIC_ACQUIRE)) return 0u;
     return rd(kIntf0 + kIntfFrameCount);
 }
 
-static void stop() {
-    if (!gScanout.mapped) return;
-    if (!gScanout.active) return;
+static void programCrop(uint32_t fbW, uint32_t fbH, uint32_t outW, uint32_t outH) {
+    const uint32_t copyW = (fbW < outW) ? fbW : outW;
+    const uint32_t copyH = (fbH < outH) ? fbH : outH;
+    const uint32_t srcX = (fbW > copyW) ? ((fbW - copyW) / 2u) : 0u;
+    const uint32_t srcY = (fbH > copyH) ? ((fbH - copyH) / 2u) : 0u;
+    const uint32_t outX = (outW > copyW) ? ((outW - copyW) / 2u) : 0u;
+    const uint32_t outY = (outH > copyH) ? ((outH - copyH) / 2u) : 0u;
+    wr(kSsppDma2 + kSsppSrcSize, (copyH << 16) | copyW);
+    wr(kSsppDma2 + kSsppSrcImgSize, (fbH << 16) | fbW);
+    wr(kSsppDma2 + kSsppSrcXy, (srcY << 16) | srcX);
+    wr(kSsppDma2 + kSsppOutSize, (copyH << 16) | copyW);
+    wr(kSsppDma2 + kSsppOutXy, (outY << 16) | outX);
+}
 
-    /* Disable INTF_0 timing engine first so DP0 stops receiving active pixels */
+static void onLiveFrame(uint32_t iova, uint32_t stride, uint32_t fw, uint32_t fh,
+                        bool ubwc, uint32_t uPixOff, uint32_t uPixPitch,
+                        uint32_t uFlagPitch, uint32_t uCtrl) {
+    if (!__atomic_load_n(&gScanout.active, __ATOMIC_ACQUIRE)) return;
+    __atomic_fetch_add(&gScanout.inFlip, 1u, __ATOMIC_ACQ_REL);
+    if (!__atomic_load_n(&gScanout.active, __ATOMIC_ACQUIRE) || !gScanout.mapped || !iova || !fw || !fh) {
+        __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint32_t err = rd(kSsppDma2 + kSsppErrStatus);
+    if (err) {
+        gScanout.dma2Errs++;
+        wr(kSsppDma2 + kSsppErrStatus, 1u << 31);
+    }
+    if (fw != gScanout.fbW || fh != gScanout.fbH) {
+        gScanout.fbW = fw;
+        gScanout.fbH = fh;
+        programCrop(fw, fh, gScanout.outW, gScanout.outH);
+    }
+    if (ubwc) {
+        wr(kSsppDma2 + kSsppSrc0Addr, iova + uPixOff);
+        wr(kSsppDma2 + kSsppSrc2Addr, iova);
+        wr(kSsppDma2 + kSsppSrcYstride0, (rd(kSsppDma2 + kSsppSrcYstride0) & 0xffff0000u) | (uPixPitch & 0xffffu));
+        wr(kSsppDma2 + kSsppSrcYstride1, (rd(kSsppDma2 + kSsppSrcYstride1) & 0xffff0000u) | (uFlagPitch & 0xffffu));
+        wr(kSsppDma2 + kSsppSrcFormat, (gScanout.srcFmt & ~(3u << 30)) | (2u << 30));
+        wr(kSsppDma2 + kSsppUnpackPat, swapRBUnpack(gScanout.unpackPat));
+        wr(kSsppDma2 + kSsppSrcOpMode, gScanout.vigOpMode | 1u);
+        wr(kSsppDma2 + kSsppUbwcCtrl, uCtrl ? uCtrl : gScanout.vigUbwcCtrl);
+    } else {
+        wr(kSsppDma2 + kSsppSrc2Addr, 0u);
+        wr(kSsppDma2 + kSsppSrc0Addr, iova);
+        wr(kSsppDma2 + kSsppSrcYstride0, (rd(kSsppDma2 + kSsppSrcYstride0) & 0xffff0000u) | (stride & 0xffffu));
+        wr(kSsppDma2 + kSsppSrcFormat, gScanout.srcFmt & ~(3u << 30));
+        wr(kSsppDma2 + kSsppUnpackPat, gScanout.unpackPat);
+        wr(kSsppDma2 + kSsppSrcOpMode, gScanout.vigOpMode);
+        wr(kSsppDma2 + kSsppUbwcCtrl, gScanout.vigUbwcCtrl);
+    }
+    wr(kCtl2 + kCtlFlush, kCtlFlushDma2 | kCtlFlushLm2);
+    gScanout.fbStride = stride;
+    gScanout.fbPhys = iova;
+    __atomic_fetch_add(&gScanout.liveFlips, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_RELEASE);
+}
+
+static void stop() {
+    if (tb710fu_dpu_set_dp_mirror) tb710fu_dpu_set_dp_mirror(nullptr);
+    __atomic_store_n(&gScanout.active, 0u, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 500u && __atomic_load_n(&gScanout.inFlip, __ATOMIC_ACQUIRE) != 0u; ++i) {
+        IODelay(20);
+    }
+    if (!gScanout.mapped) return;
+
+    wr(kIntf0 + kIntfFrameLineEn, 0u);
     wr(kIntf0 + kIntfTimingEn, 0u);
-    /* Detach DMA2 from LM_2 and clear CTL_2 active masks */
     wr(kCtl2 + kCtlLayer2, 0u);
     wr(kCtl2 + kCtlLayer2Ext, 0u);
     wr(kCtl2 + kCtlLayer2Ext2, 0u);
@@ -123,9 +215,8 @@ static void stop() {
     wr(kCtl2 + kCtlFetchPipeAct, 0u);
     wr(kCtl2 + kCtlIntfActive, 0u);
     wr(kCtl2 + kCtlIntfFlush, 1u << 0);
-    wr(kCtl2 + kCtlFlush, (1u << 13) | (1u << 8) | (1u << 17) | (1u << 31));
+    wr(kCtl2 + kCtlFlush, kCtlFlushMask);
     IODelay(2000);
-    gScanout.active = false;
 }
 
 static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t hSync,
@@ -145,43 +236,37 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     const uint32_t fbStride = (uint32_t)video.v_rowBytes;
     const uint64_t fbPhys = (uint64_t)video.v_baseAddr;
 
-    /* Stop any previous INTF_0 timing before reprogramming */
     wr(kIntf0 + kIntfTimingEn, 0u);
     IODelay(1000);
 
-    /* Inherit exact pixel format & unpack pattern from active internal pipe if valid */
-    uint32_t srcFmt = rd(kSsppVig0 + kSsppSrcFormat);
+    /* Inherit linear pixel format & unpack pattern from active internal pipe */
+    uint32_t srcFmt = rd(kSsppVig0 + kSsppSrcFormat) & ~(3u << 30);
     uint32_t unpackPat = rd(kSsppVig0 + kSsppUnpackPat);
+    uint32_t vigOpMode = rd(kSsppVig0 + kSsppSrcOpMode) & ~1u;
+    uint32_t vigUbwcCtrl = rd(kSsppVig0 + kSsppUbwcCtrl);
     if (srcFmt == 0u) {
-        srcFmt = rd(kSsppDma0 + kSsppSrcFormat);
+        srcFmt = rd(kSsppDma0 + kSsppSrcFormat) & ~(3u << 30);
         unpackPat = rd(kSsppDma0 + kSsppUnpackPat);
+        vigOpMode = rd(kSsppDma0 + kSsppSrcOpMode) & ~1u;
+        vigUbwcCtrl = rd(kSsppDma0 + kSsppUbwcCtrl);
     }
     if (srcFmt == 0u) {
         srcFmt = 0x000237ffu;   /* BGRA8888 linear fallback */
         unpackPat = 0x03020100u;
     }
 
-    /* Center-crop or center-letterbox without needing QSEED scaling */
-    const uint32_t copyW = (fbW < hActive) ? fbW : hActive;
-    const uint32_t copyH = (fbH < vActive) ? fbH : vActive;
-    const uint32_t srcX = (fbW > copyW) ? ((fbW - copyW) / 2u) : 0u;
-    const uint32_t srcY = (fbH > copyH) ? ((fbH - copyH) / 2u) : 0u;
-    const uint32_t outX = (hActive > copyW) ? ((hActive - copyW) / 2u) : 0u;
-    const uint32_t outY = (vActive > copyH) ? ((vActive - copyH) / 2u) : 0u;
-
-    /* 1. Program SSPP_DMA2 */
-    wr(kSsppDma2 + kSsppSrcSize, (copyH << 16) | copyW);
-    wr(kSsppDma2 + kSsppSrcImgSize, (fbH << 16) | fbW);
-    wr(kSsppDma2 + kSsppSrcXy, (srcY << 16) | srcX);
-    wr(kSsppDma2 + kSsppOutSize, (copyH << 16) | copyW);
-    wr(kSsppDma2 + kSsppOutXy, (outY << 16) | outX);
+    /* 1. Program SSPP_DMA2 (boot console fallback until first live mirror flip) */
+    programCrop(fbW, fbH, hActive, vActive);
     wr(kSsppDma2 + kSsppSrc0Addr, (uint32_t)(fbPhys & 0xffffffffULL));
+    wr(kSsppDma2 + kSsppSrc2Addr, 0u);
     wr(kSsppDma2 + kSsppSrcYstride0, fbStride);
+    wr(kSsppDma2 + kSsppSrcYstride1, 0u);
     wr(kSsppDma2 + kSsppSrcFormat, srcFmt);
     wr(kSsppDma2 + kSsppUnpackPat, unpackPat);
-    wr(kSsppDma2 + kSsppSrcOpMode, 0u);
+    wr(kSsppDma2 + kSsppSrcOpMode, vigOpMode);
+    wr(kSsppDma2 + kSsppUbwcCtrl, vigUbwcCtrl);
 
-    /* 2. Program LM_2 (copy blend0 op from active LM_0 if populated) */
+    /* 2. Program LM_2 */
     uint32_t blendOp = rd(kLm0 + kLmBlend0Op);
     uint32_t blendAlp = rd(kLm0 + kLmBlend0ConstAlp);
     if (blendOp == 0u) {
@@ -195,7 +280,7 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     wr(kLm2 + kLmBlend0Op, blendOp);
     wr(kLm2 + kLmBlend0ConstAlp, blendAlp);
 
-    /* 3. Program INTF_0 timing engine (connected to PINGPONG_2 via INTF_MUX=2) */
+    /* 3. Program INTF_0 timing engine (INTF_MUX=2 binds PP_2 -> INTF_0) */
     const uint32_t hTotal = hActive + hBlank;
     const uint32_t vTotal = vActive + vBlank;
     const uint32_t hBack = (hBlank > hFront + hSync) ? (hBlank - hFront - hSync) : 16u;
@@ -203,7 +288,7 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     const uint32_t hStart = hSync + hBack;
     const uint32_t vStart = vSync + vBack;
 
-    wr(kIntf0 + kIntfMux, 2u); /* PP_2 -> INTF_0 */
+    wr(kIntf0 + kIntfMux, (rd(kIntf0 + kIntfMux) & ~0xfu) | 2u); /* PP_2 -> INTF_0 */
     wr(kIntf0 + kIntfHsyncCtl, (hTotal << 16) | hSync);
     wr(kIntf0 + kIntfVsyncPerF0, vTotal * hTotal);
     wr(kIntf0 + kIntfVsyncPwF0, vSync * hTotal);
@@ -215,24 +300,26 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     wr(kIntf0 + kIntfActHctl, 0u);
     wr(kIntf0 + kIntfBorderColor, 0u);
     wr(kIntf0 + kIntfUnderflowClr, 0u);
+    wr(kIntf0 + kIntfHsyncSkew, 0u);
     wr(kIntf0 + kIntfPolarityCtl, (hSyncNeg ? 1u : 0u) | (vSyncNeg ? 2u : 0u));
+    wr(kIntf0 + kIntfFrameLineEn, 1u);
 
-    /* 4. Bind SSPP_DMA2 -> LM_2 (stage 0 = 2 << 15) + INTF_0 on CTL_2, flush & start */
-    wr(kCtl2 + kCtlTop, 0u);
-    wr(kCtl2 + kCtlLayer2, 2u << 15); /* DMA2 on STAGE_0 */
+    /* 4. Bind SSPP_DMA2 -> LM_2 STAGE_0 (CTL_LAYER_EXT2[3:0] = 1, per dpu_hw_ctl.c),
+     *    set BORDER_OUT and CTL_DEFAULT_GROUP_ID << 28, flush with DMA2=BIT(24). */
+    wr(kCtl2 + kCtlTop, kCtlTopDefaultGrp);
+    wr(kCtl2 + kCtlLayer2, kCtlBorderOut);
     wr(kCtl2 + kCtlLayer2Ext, 0u);
-    wr(kCtl2 + kCtlLayer2Ext2, 0u);
+    wr(kCtl2 + kCtlLayer2Ext2, 1u);       /* SSPP_DMA2 on STAGE_0 */
     wr(kCtl2 + kCtlLayer2Ext3, 0u);
     wr(kCtl2 + kCtlFetchPipeAct, 1u << 2); /* DMA2 fetch pipe active */
     wr(kCtl2 + kCtlIntfActive, 1u << 0);   /* INTF_0 active */
     wr(kCtl2 + kCtlIntfFlush, 1u << 0);    /* INTF_0 flush */
-    wr(kCtl2 + kCtlFlush, (1u << 13) | (1u << 8) | (1u << 17) | (1u << 31)); /* DMA2|LM2|CTL|INTF */
+    wr(kCtl2 + kCtlFlush, kCtlFlushMask);
     wr(kCtl2 + kCtlStart, 1u);
 
     /* 5. Enable INTF_0 timing engine */
     wr(kIntf0 + kIntfTimingEn, 1u);
 
-    gScanout.active = true;
     gScanout.fbW = fbW;
     gScanout.fbH = fbH;
     gScanout.fbStride = fbStride;
@@ -241,9 +328,17 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
     gScanout.outH = vActive;
     gScanout.srcFmt = srcFmt;
     gScanout.unpackPat = unpackPat;
+    gScanout.vigOpMode = vigOpMode;
+    gScanout.vigUbwcCtrl = vigUbwcCtrl;
+    gScanout.dma2Errs = 0u;
+    __atomic_store_n(&gScanout.liveFlips, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gScanout.active, 1u, __ATOMIC_RELEASE);
 
-    printf("TB710FU DP Scanout: INTF_0 active %ux%u <- fb %ux%u (pa=0x%llx fmt=0x%08x)\n",
-           hActive, vActive, fbW, fbH, (unsigned long long)fbPhys, srcFmt);
+    if (tb710fu_dpu_set_dp_mirror) tb710fu_dpu_set_dp_mirror(&onLiveFrame);
+
+    printf("TB710FU DP Scanout: INTF_0 active %ux%u <- fb %ux%u (pa=0x%llx fmt=0x%08x hook=%d)\n",
+           hActive, vActive, fbW, fbH, (unsigned long long)fbPhys, srcFmt,
+           tb710fu_dpu_set_dp_mirror ? 1 : 0);
     return true;
 }
 

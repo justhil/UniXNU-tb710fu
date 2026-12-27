@@ -1950,8 +1950,49 @@ static unsigned measureScanoutHz()
 }
 
 static uint32_t gScanoutNominalHz;
+static volatile uint32_t gPanelSwitchInFlight;
+static volatile uint32_t gFlipInFlight;
 static bool gPanelBoot144Tried = false;
 extern "C" int tb710fu_panel_switch_hz(unsigned targetHz);
+
+extern "C" bool tb710fu_panel_switch_busy(void)
+{
+    return __atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" bool tb710fu_panel_flip_enter(void)
+{
+    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_ACQUIRE) != 0u) return false;
+    __atomic_fetch_add(&gFlipInFlight, 1u, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_RELEASE);
+        return false;
+    }
+    return true;
+}
+
+extern "C" void tb710fu_panel_flip_leave(void)
+{
+    __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_RELEASE);
+}
+
+typedef void (*Tb710fuDpFlipFn)(uint32_t iova, uint32_t stride, uint32_t fw, uint32_t fh,
+                                bool ubwc, uint32_t uPixOff, uint32_t uPixPitch,
+                                uint32_t uFlagPitch, uint32_t uCtrl);
+static Tb710fuDpFlipFn gDpMirrorCb;
+
+extern "C" void tb710fu_dpu_set_dp_mirror(Tb710fuDpFlipFn fn)
+{
+    __atomic_store_n(&gDpMirrorCb, fn, __ATOMIC_RELEASE);
+}
+
+extern "C" void tb710fu_dpu_note_live_frame(uint32_t iova, uint32_t stride, uint32_t fw, uint32_t fh,
+                                            bool ubwc, uint32_t uPixOff, uint32_t uPixPitch,
+                                            uint32_t uFlagPitch, uint32_t uCtrl)
+{
+    const Tb710fuDpFlipFn fn = __atomic_load_n(&gDpMirrorCb, __ATOMIC_ACQUIRE);
+    if (fn) fn(iova, stride, fw, fh, ubwc, uPixOff, uPixPitch, uFlagPitch, uCtrl);
+}
 
 extern "C" unsigned native_legacy_scanout_hz(void)
 {
@@ -2127,12 +2168,15 @@ static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t
     const uint8_t b2 = (targetHz == 144u) ? 0x80u : 0x91u;
     const uint8_t b3 = (targetHz == 144u) ? 0x00u : 0x40u;
 
+    unsigned useLp = 0u;
+    (void)PE_parse_boot_argn("tb710fu-dfps-lp", &useLp, sizeof(useLp));
+    const uint32_t dmaCtrl = useLp ? 0x94000000u : 0x90000000u; /* BROADCAST_EN | (LP or HS) */
     dsi0[0x011cu / 4u] = origClk0 | 0x23fu;
     dsi1[0x011cu / 4u] = origClk1 | 0x23fu;
     dsi0[0x0004u / 4u] = origCtrl0 | 7u;
     dsi1[0x0004u / 4u] = origCtrl1 | 7u;
-    dsi0[0x003cu / 4u] = 0x90000000u; /* BROADCAST_EN | EMBEDDED_MODE | HS */
-    dsi1[0x003cu / 4u] = 0x90000000u;
+    dsi0[0x003cu / 4u] = dmaCtrl;
+    dsi1[0x003cu / 4u] = dmaCtrl;
     // SM8650 dsi_ctrl_hw_22_schedule_dma_cmd: bit 28 enables line scheduling.
     // DYN_REFRESH_DONE was observed near VSYNC (lines 2-14). In that
     // case trigger directly instead of scheduling a line that already passed.
@@ -2343,43 +2387,85 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
         return 0;
     }
 
+    if (curVtotal != 2260u || (curHtotal != 491u && curHtotal != 589u)) {
+        printf("TB710FU GopDisplay: switch_hz refused unexpected timing htotal=%u vtotal=%u\n",
+               curHtotal, curVtotal);
+        return -8;
+    }
+
     volatile uint8_t *prepared = nullptr;
     uint32_t preparedPa = 0;
     if (allowFallback && dsiCmdBuffer(&prepared, &preparedPa) != 1u) return -7;
+
+    /* Serialize against direct-scanout flip() so CTL_0 (0x15018) and INTF timing
+     * flush never collide mid-frame across 144 <-> 120/60 Hz switches. */
+    __atomic_store_n(&gPanelSwitchInFlight, 1u, __ATOMIC_RELEASE);
+    bool flipQuiesced = false;
+    for (unsigned i = 0; i < 1000u; ++i) {
+        if (__atomic_load_n(&gFlipInFlight, __ATOMIC_ACQUIRE) == 0u &&
+            !(scanoutWord(ctl, kCtlFlushStatus) & 0x3u)) {
+            flipQuiesced = true;
+            break;
+        }
+        IODelay(20);
+    }
+    if (!flipQuiesced) {
+        __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_RELEASE);
+        printf("TB710FU GopDisplay: switch_hz aborted (flip/CTL busy target=%u flush=%08x)\n",
+               targetHz, scanoutWord(ctl, kCtlFlushStatus));
+        return -9;
+    }
+
     tb710fu_vblank_switch_quiet(true);
 
     /* Same-frame atomic HFP-DFPS + NT36532 B2/B3 switch (zero-frame desync):
      * 1) Wait for active video in Frame N, then stage double-buffered DSI + DPU
      *    INTF HFP timing so the host latches the new htotal at Frame N+1 VSYNC.
      * 2) Immediately (still in Frame N active video) schedule NT36532 B2/B3 DCS
-     *    in HS mode at Frame N+1 line 1 (VBP, before active scan) so both host
-     *    and panel TCON switch on Frame N+1 together without a 1-frame flash. */
-    auto waitActiveVideo = [ctl]() {
-        for (unsigned i = 0; i < 400u; ++i) {
-            const uint32_t line = scanoutWord(ctl, kIntfFrameCounter[0] + 4u) & 0xffffu;
-            if (line >= 300u && line < 1600u) break;
-            IODelay(25);
+     *    at Frame N+1 line 1 (VBP, before active scan) so both host and panel
+     *    TCON switch on Frame N+1 together without tearing or a 1-frame flash. */
+    uint32_t activeLine = 0u;
+    bool inActiveVideo = false;
+    for (unsigned i = 0; i < 1600u; ++i) {
+        activeLine = scanoutWord(ctl, kIntfFrameCounter[0] + 4u) & 0xffffu;
+        if (activeLine >= 300u && activeLine < 1600u) {
+            inActiveVideo = true;
+            break;
         }
-    };
+        IODelay(25);
+    }
+    if (!inActiveVideo) {
+        tb710fu_vblank_switch_quiet(false);
+        __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_RELEASE);
+        printf("TB710FU GopDisplay: switch_hz aborted (no active video line=%u target=%u)\n",
+               activeLine, targetHz);
+        return -10;
+    }
 
-    waitActiveVideo();
     const uint32_t frameBeforeFlush = scanoutWord(ctl, kIntfFrameCounter[0]);
     dsiApplyHfpDfps(dsi, ctl, curVtotal, targetHtotal);
     const unsigned dcsRc = dsiSendRefreshDcsPair(dsi, dsi + (0x2000u / 4u), hwTargetHz, false);
-    for (unsigned i = 0; i < 400u; ++i) {
-        if (scanoutWord(ctl, kIntfFrameCounter[0]) != frameBeforeFlush) break;
+    bool frameStepped = false;
+    for (unsigned i = 0; i < 500u; ++i) {
+        if (scanoutWord(ctl, kIntfFrameCounter[0]) != frameBeforeFlush) {
+            frameStepped = true;
+            break;
+        }
         IODelay(50);
     }
-    dsi[0x01e8u / 4u] = 0u; /* Clear DSI_TIMING_DB_MODE after latch */
+    const uint32_t frameAfterFlush = scanoutWord(ctl, kIntfFrameCounter[0]);
+    dsi[0x01e8u / 4u] = 0u; /* Clear DSI_TIMING_DB_MODE after latch or timeout */
     dsi[0x21e8u / 4u] = 0u;
     __asm__ volatile("dsb sy" ::: "memory");
     tb710fu_vblank_switch_quiet(false);
+    __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_RELEASE);
 
     const unsigned measured = verifyPhysicalRate(hwTargetHz);
-    printf("TB710FU GopDisplay: switch_hz mode=%s target=%u hw=%u htotal=%u->%u dcs=%u measured=%u\n",
+    printf("TB710FU GopDisplay: switch_hz mode=%s target=%u hw=%u htotal=%u->%u line=%u frame=%u->%u stepped=%u dcs=%u measured=%u\n",
            allowFallback ? "hfp_dfps" : "hfp_fallback", targetHz, hwTargetHz,
-           curHtotal, targetHtotal, dcsRc, measured);
-    if (dcsRc == 1u && measured == hwTargetHz) {
+           curHtotal, targetHtotal, activeLine, frameBeforeFlush, frameAfterFlush,
+           frameStepped ? 1u : 0u, dcsRc, measured);
+    if (dcsRc == 1u && frameStepped && measured == hwTargetHz) {
         __atomic_store_n(&gScanoutNominalHz, targetHz, __ATOMIC_RELAXED);
         return 0;
     }

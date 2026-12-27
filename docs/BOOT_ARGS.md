@@ -156,4 +156,6 @@ tb710fu-touch=3 tb710fu-keys=1
 | `tb710fu-touch-irq` | `u32` | `1` | L1 | no | `Tb710fuInput` | Enable interrupt-driven NT36532 touch sampling (0 = polling fallback). |
 | `tb710fu-touch-pointer` | `u32` | `0` | L1 | no | `Tb710fuInput` | Touch pointer mode override. |
 | `tb710fu-ucsi` | `u32` | `1` | L1.5 | no | `Tb710fuPower` | Enable Qualcomm PMIC GLINK UCSI Type-C connector state machine. |
+| `tb710fu-cpufreq-idle-knee` | `u32` | `55` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Minimum OPP percent for REALTIME/UI/ABOVEUI threads in perfctlCsw when not framing/busy (35..100). |
+| `tb710fu-dfps-lp` | `u32` | `0` | L1 | yes | `GopDisplaySupport.cpp` | Send NT36532 HFP-DFPS B2/B3 refresh DCS commands in LP mode (1) instead of HS mode (0). |
 | `tb710fu-watchdog` | `u32` | `0` | L1.5 | yes | `Tb710fuWatchdog.cpp` | Diagnostic watchdog override flag (disabled in release). |

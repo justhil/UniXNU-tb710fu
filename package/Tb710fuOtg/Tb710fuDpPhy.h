@@ -245,26 +245,43 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
         IODelay(20);
     }
 
-    /* DP COM init: power up, override resets, select orientation and mode */
-    wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, 0x01u);
-    wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, 0x15u);
-    /* TYPEC_CTRL: SW_PORTSELECT (bit 0) | SW_PORTSELECT_MUX (bit 1); bit 0 = reverse */
-    wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
-    /* PHY_MODE_CTRL: 0x02 = DP-only (4-lane), 0x03 = USB3+DP combo (2-lane) */
-    wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, dpOnly4Lane ? 0x02u : 0x03u);
-    /* Deassert DP PHY reset (keep USB3 reset if DP-only, or release both if combo) */
-    wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, dpOnly4Lane ? 0x04u : 0x00u);
-    wr(gPhy.qmp, kOffCom + kComSwReset, 0x01u);
-    IODelay(10);
-    wr(gPhy.qmp, kOffCom + kComSwReset, 0x00u);
+    /* QPHY_V3_DP_COM_RESET_OVRD_CTRL (0x1c) bits from Linux phy-qcom-qmp-combo.c:
+     *   BIT(0) SW_DPPHY_RESET   BIT(1) SW_DPPHY_RESET_MUX
+     *   BIT(2) SW_USB3PHY_RESET BIT(3) SW_USB3PHY_RESET_MUX
+     *   BIT(4) SW_USB4PHY_RESET BIT(5) SW_USB4PHY_RESET_MUX */
+    constexpr uint32_t kRstDp   = 0x03u;
+    constexpr uint32_t kRstUsb3 = 0x0cu;
+    constexpr uint32_t kRstAll  = 0x3fu;
 
-    /* qmp_v4_dp_aux_init */
+    if (Usb3Phy::state.ready && !dpOnly4Lane) {
+        /* Combo dock: keep live USB3 PCS untouched; only bring DP mode up. */
+        wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, rd(gPhy.qmp, kOffCom + kComPowerDownCtrl) | 0x01u);
+        wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, 0x03u); /* USB3_MODE | DP_MODE */
+        const uint32_t ovrd = rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl);
+        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, ovrd & ~kRstDp);
+        IODelay(10);
+    } else {
+        /* Override HW resets via *_MUX bits before changing mode/orientation. */
+        wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, 0x01u);
+        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, kRstAll);
+        /* TYPEC_CTRL: SW_PORTSELECT (bit 0) | SW_PORTSELECT_MUX (bit 1); bit 0 = reverse */
+        wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
+        /* PHY_MODE_CTRL: 0x02 = DP-only (4-lane), 0x03 = USB3+DP combo (2-lane) */
+        wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, dpOnly4Lane ? 0x02u : 0x03u);
+        /* Release DP reset (and USB3 if combo); keep USB3 held in reset for DP-only. */
+        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, dpOnly4Lane ? (kRstAll & ~kRstDp) : (kRstAll & ~(kRstDp | kRstUsb3)));
+        wr(gPhy.qmp, kOffCom + kComSwReset, 0x01u);
+        IODelay(10);
+        wr(gPhy.qmp, kOffCom + kComSwReset, 0x00u);
+    }
+
+    /* qmp_v4_dp_aux_init with TB710FU live.dtb overrides (aux-cfg0=0x20, aux-cfg3=0x2c) */
     wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x3du);
     wr(gPhy.qmp, kOffSerdes + kComBiasEnClkbuf, 0x17u);
-    wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg0, 0x00u);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg0, 0x20u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg1, 0x13u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg2, 0xa4u);
-    wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg3, 0x00u);
+    wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg3, 0x2cu);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg4, 0x0au);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg5, 0x26u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg6, 0x0au);
@@ -273,7 +290,7 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg9, 0x03u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntMask, 0x1fu);
 
-    /* Enable DISP_CC AHB + DPTX0 AUX clock (parent 0 = BI_TCXO 19.2 MHz) */
+    /* Re-enable DISP_CC AHB + DPTX0 AUX clock (parent 0 = BI_TCXO 19.2 MHz) */
     (void)enableCbcr(gPhy.dispCc, kDispCcAhbCbcr);
     (void)updateRcgr(gPhy.dispCc, kDispCcDptx0AuxCmdRcgr, kDispCcDptx0AuxCfgRcgr, 0x00000001u);
     (void)enableCbcr(gPhy.dispCc, kDispCcDptx0AuxCbcr);
@@ -437,6 +454,12 @@ static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps) {
 static void powerOff() {
     if (gPhy.mapped) {
         wr(gPhy.qmp, kOffDpPhy + kPhyPdCtl, 0x00u);
+        if (!Usb3Phy::state.ready) {
+            wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, 0x01u); /* back to USB3-only default */
+        } else {
+            wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl,
+               rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl) | 0x03u); /* hold DP in reset, keep USB3 live */
+        }
     }
     gPhy.pllReady = false;
     gPhy.auxReady = false;
