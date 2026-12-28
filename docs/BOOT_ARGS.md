@@ -157,7 +157,7 @@ RAM-only profiles must retain their own storage policy.
 | `tb710fu-cpufreq-turbo` | `u32` | `1` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Allow A720 turbo OPP rows on EPSS domains d1 and d3 (0 disables them). |
 | `tb710fu-crash-reboot` | `u32` | `1` | L1 | no | `Tb710fuUsbCdc` | Automatically warm-reset on panic when no CDC host is connected (>25 s post-boot) so the 64 KiB ramoops crash ring is immediately readable via `kern.tb710fu_last_crash`. |
 | `tb710fu-dp` | `u32` | `1` | L1.5 | no | `GopDisplayStart.cpp,Tb710fuOtg` | Master gate for native external DisplayPort / HDMI Alt-Mode output (0 disables external framebuffer and DP worker). |
-| `tb710fu-dp-always-reg` | `u32` | `0` | L1.5 | yes | `Tb710fuExternalDisplay.cpp` | Bypass deferred registration and register `/arm-io/dispext0` immediately at boot even without an external display attached. |
+| `tb710fu-dp-always-reg` | `u32` | `1` | L1.5 | yes | `Tb710fuExternalDisplay.cpp` | Register `/arm-io/dispext0` immediately at boot (default `1` so WindowServer enumerates both FBs at startup; set `0` for PR #332 deferred registration). |
 | `tb710fu-dp-disable` | `u32` | `0` | L1.5 | yes | `GopDisplayStart.cpp,Tb710fuOtg` | Legacy override to disable external DisplayPort / HDMI output when set to 1. |
 | `tb710fu-gop` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Start TB710FU IOMobileFramebuffer GOP display adapter. |
 | `tb710fu-gop-dpi` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Override reported panel DPI for GOP display. |

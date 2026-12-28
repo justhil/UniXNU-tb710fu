@@ -719,6 +719,8 @@ static void testGopSupportStartAndExtAbiInvariants() {
     assert(dpHdr.find("if (retrain && dpPluggedNow && gDp.hotplugNotifiedPlug)") != std::string::npos);
     assert(dpHdr.find("if (gDp.mapped && DpPhy::gPhy.auxReady && DpPhy::gPhy.linkClkOn)") != std::string::npos);
     assert(dpHdr.find("tb710fu_last_crash") != std::string::npos);
+    /* Default eager registration so WindowServer enumerates both FBs at boot */
+    assert(extDisp.find("unsigned alwaysReg = 1u;") != std::string::npos);
     /* Slot 470 (are_timings_enabled) MUST NOT clear swap queue state */
     const auto posSlot470 = extDisp.find("bool cancelSwapsAfterTimeout() override {");
     const auto posApply = extDisp.find("int applyStateRequest(");

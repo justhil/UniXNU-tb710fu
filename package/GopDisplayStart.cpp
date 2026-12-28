@@ -836,8 +836,8 @@ extern "C" void native_tb710fu_gop_display_start(void)
 
         /* Prepare second genuine IOMobileFramebufferLegacy under /arm-io/dispext0
          * for native macOS external DisplayPort/HDMI displays (isMainDisplay() == false).
-         * With PR #332 deferred registration, /arm-io/dispext0 is detached from gIODTPlane
-         * right after start() until the first real DP hotplug occurs. */
+         * Registered eagerly at boot by default (alwaysReg=1) so WindowServer sees
+         * FB Count = 2; tb710fu-dp-always-reg=0 keeps PR #332 deferred detach. */
         unsigned dpEnable = 1;
         (void)PE_parse_boot_argn("tb710fu-dp", &dpEnable, sizeof(dpEnable));
         unsigned dpDisable = 0;

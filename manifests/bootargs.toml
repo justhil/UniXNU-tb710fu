@@ -194,11 +194,11 @@ description = "Master gate for native external DisplayPort / HDMI Alt-Mode outpu
 [[bootarg]]
 name = "tb710fu-dp-always-reg"
 type = "u32"
-default = "0"
+default = "1"
 driver = "Tb710fuExternalDisplay.cpp"
 layer = "L1.5"
 diagnostic = true
-description = "Bypass deferred registration and register /arm-io/dispext0 immediately at boot."
+description = "Register /arm-io/dispext0 immediately at boot (default 1 for WindowServer startup FB enumeration; set 0 for deferred registration)."
 
 [[bootarg]]
 name = "tb710fu-dp-disable"

@@ -1201,12 +1201,16 @@ public:
         extCrashMark("ext:reg_svc");
         tb710fu_ext_display_publish_dt();
         IOService::registerService(options);
-        printf("TB710FU ExtDisplay: registered service on first plug (connected=%u)\n",
+        printf("TB710FU ExtDisplay: registered service (connected=%u)\n",
                connected ? 1u : 0u);
     }
 
     bool start(IOService *provider) override {
-        unsigned alwaysReg = 0u;
+        /* Register /arm-io/dispext0 eagerly at boot by default: WindowServer on
+         * macOS 27.3 locks its FB count during startup (expect: 1 -> ignores late
+         * registerService() on hotplug). Pass tb710fu-dp-always-reg=0 to opt into
+         * deferred registration. */
+        unsigned alwaysReg = 1u;
         (void)PE_parse_boot_argn("tb710fu-dp-always-reg", &alwaysReg, sizeof(alwaysReg));
         allowServiceRegister_ = (alwaysReg != 0u);
         __atomic_store_n(&serviceRegistered_, false, __ATOMIC_RELEASE);
@@ -1364,8 +1368,8 @@ public:
     }
 
     void registerService(IOOptionBits options = 0) override {
-        /* PR #332 deferred registration: defer publishing until first real DP plug
-         * so unplugged boots keep Ref_FB == Act_FB == 1 with zero WindowServer drag.
+        /* Eager registration by default (alwaysReg=1) so WindowServer sees both
+         * FBs at boot; tb710fu-dp-always-reg=0 defers until first DP plug.
          * NEVER write a CFBoolean to "IOMFBDisplayRefresh". */
         deferredRegOptions_ = options;
         if (!allowServiceRegister_) {
