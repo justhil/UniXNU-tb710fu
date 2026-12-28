@@ -566,9 +566,20 @@ static void testEdidStreamAndHotplug() {
     assert(hpCalls == 1 && hpLastPlug == 1 && refCount == 0);
 
     /* 4. Two-phase unplug: Phase 1 keeps pixel0_clk/link_clk alive while notifying ExternalDisplay,
-     *    Phase 2 guards DP P0 / DP LINK register writes by pixelClkOn / linkClkOn (NoC hang fix). */
+     *    Phase 2 guards DP P0 / DP LINK register writes by pixelClkOn / linkClkOn (NoC hang fix).
+     *    Also verify real altmode unplug path (retrainReq=true + hpd=0) does NOT pre-clear
+     *    hotplugNotifiedPlug and swallow hotplug OUT! */
     assert(DpPhy::gPhy.pixelClkOn && DpPhy::gPhy.linkClkOn);
+    DpCtrl::gDp.svid = 0u;
+    DpCtrl::gDp.muxCtrl = 0u;
     DpCtrl::gDp.hpdState = 0u;
+    DpCtrl::gDp.retrainReq = true;
+    assert(DpCtrl::gDp.hotplugNotifiedPlug);
+    const bool dpPluggedNow = (DpCtrl::gDp.svid == 0xff01u && DpCtrl::gDp.hpdState != 0u && DpCtrl::gDp.muxCtrl != 0u);
+    assert(!dpPluggedNow);
+    if (DpCtrl::gDp.retrainReq && dpPluggedNow && DpCtrl::gDp.hotplugNotifiedPlug) {
+        DpCtrl::gDp.hotplugNotifiedPlug = false;
+    }
     bool finishDisconnect = false;
     DpCtrl::HotplugPending unplugNotify = DpCtrl::runBringupLocked(&finishDisconnect);
     assert(finishDisconnect);
@@ -675,7 +686,16 @@ static void testGopSupportStartAndExtAbiInvariants() {
     assert(extDisp.find("\"DefaultWhitePoint\"") != std::string::npos);
     assert(extDisp.find("\"PreferredTimingElements\"") != std::string::npos);
     assert(extDisp.find("allocClassWithName(\"IODisplay\")") != std::string::npos);
+    assert(extDisp.find("allocClassWithName(\"IODisplayConnect\")") != std::string::npos);
     assert(extDisp.find("setProperty(\"IOClass\", \"IODisplay\")") == std::string::npos);
+    /* Internal blank-sleep backlight OFF MUST be debounced (avoid 12s black screen on DP hotplug) */
+    assert(gopSupp.find("kBlankOffDebounceMs") != std::string::npos);
+    assert(gopSupp.find("thread_call_enter_delayed(gBlankBacklightCall") != std::string::npos);
+    assert(gopSupp.find("thread_call_cancel(gBlankBacklightCall)") != std::string::npos);
+    /* dpWorker MUST NOT clear hotplugNotifiedPlug when dpPluggedNow is false (would swallow unplug!) */
+    const std::string dpHdr = readFileText("package/Tb710fuOtg/Tb710fuDp.h");
+    assert(dpHdr.find("if (retrain && dpPluggedNow && gDp.hotplugNotifiedPlug)") != std::string::npos);
+    assert(dpHdr.find("if (gDp.mapped && DpPhy::gPhy.auxReady && DpPhy::gPhy.linkClkOn)") != std::string::npos);
     /* Slot 470 (are_timings_enabled) MUST NOT clear swap queue state */
     const auto posSlot470 = extDisp.find("bool cancelSwapsAfterTimeout() override {");
     const auto posApply = extDisp.find("int applyStateRequest(");

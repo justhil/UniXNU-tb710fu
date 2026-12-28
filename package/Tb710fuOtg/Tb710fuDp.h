@@ -1121,8 +1121,11 @@ static void dpWorker(void *, wait_result_t) {
             linkStillLockedLocked()) {
             gDp.hpdIrq = 0u;
         } else if (retrain || gDp.stage < 4 || gDp.hpdState == 0u) {
-            if (retrain && gDp.hotplugNotifiedPlug) {
-                /* Force unplug/replug transition on explicit retrain */
+            const bool dpPluggedNow = (gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u);
+            if (retrain && dpPluggedNow && gDp.hotplugNotifiedPlug) {
+                /* Force unplug/replug transition ONLY on explicit retrain while still plugged.
+                 * Never clear hotplugNotifiedPlug on disconnect, or runBringupLocked() will
+                 * suppress the hotplug OUT callback and leave ExternalDisplay dangling! */
                 gDp.hotplugNotifiedPlug = false;
             }
             pending = runBringupLocked(&finishDisconnect);
@@ -1250,12 +1253,19 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
     uint32_t c[12] = {};
     IOLockLock(gDp.lock);
     DpPhy::readClockDbg(c);
-    if (gDp.mapped) {
+    if (gDp.mapped && DpPhy::gPhy.auxReady && DpPhy::gPhy.linkClkOn) {
         (void)auxDpcdRead(0x00005u, ds, 4u);
         (void)auxDpcdRead(0x0000eu, &rdInt, 1u);
         (void)auxDpcdRead(0x00100u, lcfg, 9u);
         (void)auxDpcdRead(0x00200u, post, 8u);
         (void)auxDpcdRead(0x00600u, &pwr, 1u);
+        const uint32_t p0Bist = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegBistEnable) : 0u;
+        const uint32_t p0Te   = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegTimingEngineEn) : 0u;
+        const uint32_t p0Ic   = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegIntfConfig) : 0u;
+        const uint32_t p0Tpg  = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegTpgMainCtrl) : 0u;
+        const uint32_t p0Tcfg = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegTpgVideoCfg) : 0u;
+        const uint32_t p0Dto  = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegDscDto) : 0u;
+        const uint32_t p0Sc   = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegStreamCfg) : 0u;
         snprintf(buf, sizeof(buf),
                  "fm=%d mode=(%u,%u,%u,%u %u,%u,%u,%u hn=%u vn=%u) "
                  "dpcd=(ds=%02x.%02x.%02x.%02x ri=%02x pwr=%02x lcfg=%02x.%02x.%02x/%02x.%02x "
@@ -1278,14 +1288,17 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
                  rd(kLink + kRegMisc1Misc0), rd(kLink + kRegValidBoundary),
                  rd(kLink + kRegValidBoundary2), rd(kLink + kRegLaneMapping),
                  rd(kLink + kRegMainlinkReady), rd(kLink + kRegTu),
-                 rd(kP0 + kRegBistEnable), rd(kP0 + kRegTimingEngineEn), rd(kP0 + kRegIntfConfig),
-                 rd(kP0 + kRegTpgMainCtrl), rd(kP0 + kRegTpgVideoCfg),
-                 rd(kP0 + kRegDscDto), rd(kP0 + kRegStreamCfg),
+                 p0Bist, p0Te, p0Ic, p0Tpg, p0Tcfg, p0Dto, p0Sc,
                  rd(kAhb + kRegClkCtrl), rd(kAhb + kRegClkActive),
                  rd(kAhb + kRegIntrStatus), rd(kAhb + kRegIntrStatus2),
                  c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]);
     } else {
-        snprintf(buf, sizeof(buf), "unmapped");
+        snprintf(buf, sizeof(buf),
+                 "idle stage=%d mapped=%d aux=%d lclk=%d pclk=%d "
+                 "cc=(p0=%x/%x m=%u n=%x d=%x cb=%x l=%x/%x div=%x lcb=%x icb=%x acb=%x)",
+                 gDp.stage, gDp.mapped ? 1 : 0, DpPhy::gPhy.auxReady ? 1 : 0,
+                 DpPhy::gPhy.linkClkOn ? 1 : 0, DpPhy::gPhy.pixelClkOn ? 1 : 0,
+                 c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]);
     }
     IOLockUnlock(gDp.lock);
     return sysctl_handle_string(oid, buf, sizeof(buf), req);

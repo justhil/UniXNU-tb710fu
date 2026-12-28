@@ -1582,6 +1582,7 @@ extern "C" void tb710fu_gop_blank_now(void)
 
 namespace {
 constexpr uint64_t kBlankLockScreenSuppressNs = 12000000000ULL;
+constexpr uint32_t kBlankOffDebounceMs = 400u;
 int gBlankPowerMode = -1;
 int gBlankDesired = 1;
 uint32_t gBlankOwnsOff = 0;
@@ -1658,14 +1659,27 @@ extern "C" void native_legacy_blank_power(bool off)
         }
     }
     if (gBlankPowerMode < 1 || !gBlankBacklightCall) return;
-    // A frame can arrive before the OFF call runs, or during its I2C
-    // transfer. Publish both edges even before the worker owns the blank.
-    // THREAD_CALL_OPTIONS_ONCE re-runs a busy call after the current pass.
+    // Debounce OFF by 400ms: WindowServer emits a brief (~16-50ms) blank swap
+    // on the internal display during multi-display hotplug/reconfiguration.
+    // Immediate OFF + 12s lock-screen wake suppression would otherwise trap the
+    // internal backlight OFF for 12s whenever an external monitor is plugged in.
+    // Cancelling the pending delayed OFF on the next real frame avoids both.
     const int desired = off ? 0 : 1;
     const bool changed = (__atomic_exchange_n(&gBlankDesired, desired, __ATOMIC_ACQ_REL) != desired);
-    if (changed || (!off && __atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE) &&
-                    blankWakeSuppressElapsed())) {
-        thread_call_enter(gBlankBacklightCall);
+    if (off) {
+        if (changed) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(kBlankOffDebounceMs, kMillisecondScale, &deadline);
+            thread_call_enter_delayed(gBlankBacklightCall, deadline);
+        }
+    } else {
+        if (changed) {
+            (void)thread_call_cancel(gBlankBacklightCall);
+        }
+        if (__atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE) &&
+            (changed || blankWakeSuppressElapsed())) {
+            thread_call_enter(gBlankBacklightCall);
+        }
     }
 }
 

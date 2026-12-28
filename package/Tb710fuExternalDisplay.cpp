@@ -368,9 +368,16 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         if (!self) return;
         if (!__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) && !self->childDisplay) {
             const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
-            OSObject *obj = (loaded == kOSReturnSuccess || loaded == kOSKextReturnStartStopError)
-                ? OSMetaClass::allocClassWithName("IODisplay")
-                : nullptr;
+            const bool kextOk = (loaded == kOSReturnSuccess || loaded == kOSKextReturnStartStopError);
+            OSObject *obj = nullptr;
+            const char *cls = "none";
+            if (kextOk) {
+                /* IODisplay is abstract on macOS 27.3 (26C5035r); fall back to IODisplayConnect
+                 * just like internal NativeLegacyDisplay. */
+                obj = OSMetaClass::allocClassWithName("IODisplay");
+                cls = obj ? "IODisplay" : "IODisplayConnect";
+                if (!obj) obj = OSMetaClass::allocClassWithName("IODisplayConnect");
+            }
             IOService *disp = OSDynamicCast(IOService, obj);
             OSData *edid = OSDynamicCast(OSData, self->getProperty("NativeDisplayEDID"));
             bool attached = false;
@@ -386,8 +393,8 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
                     self->childDisplay = disp;
                 }
             }
-            printf("TB710FU ExtDisplay: IODisplay child %s (kext=%d)\n",
-                   attached ? "attached" : "failed", static_cast<int>(loaded));
+            printf("TB710FU ExtDisplay: %s child %s (kext=%d)\n",
+                   cls, attached ? "attached" : "failed", static_cast<int>(loaded));
             OSSafeReleaseNULL(obj);
         }
         self->release();
