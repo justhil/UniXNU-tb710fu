@@ -157,7 +157,10 @@ static inline void tb710fu_cr_append_bytes(uintptr_t base, volatile uint32_t *po
         const uint8_t b = bytes[i];
         ring[(pos + (uint32_t)i) % TB710FU_CRASH_TEXT_CAP] = (b == '\r') ? (uint8_t)' ' : b;
     }
-    tb710fu_cr_wr32(base, TB710FU_CR_OFF_WRITE_POS, pos + (uint32_t)len);
+    const uint32_t end = pos + (uint32_t)len;
+    if (end > tb710fu_cr_rd32(base, TB710FU_CR_OFF_WRITE_POS)) {
+        tb710fu_cr_wr32(base, TB710FU_CR_OFF_WRITE_POS, end);
+    }
 }
 
 static inline void tb710fu_cr_mark(uintptr_t base, volatile uint32_t *posState,

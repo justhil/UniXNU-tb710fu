@@ -1739,9 +1739,11 @@ extern "C" void tb710fu_gop_note_ext_hotplug(void)
     uint64_t deadline = 0;
     clock_interval_to_deadline(kExtHotplugBlankGuardMs, kMillisecondScale, &deadline);
     __atomic_store_n(&gExtHotplugGuardUntil, deadline, __ATOMIC_RELEASE);
-    __atomic_store_n(&gBlankDesired, 1, __ATOMIC_RELEASE);
-    if (gBlankBacklightCall) {
-        (void)thread_call_cancel(gBlankBacklightCall);
+    if (!__atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gBlankDesired, 1, __ATOMIC_RELEASE);
+        if (gBlankBacklightCall) {
+            (void)thread_call_cancel(gBlankBacklightCall);
+        }
     }
 }
 
