@@ -105,25 +105,6 @@ struct ExtAsyncHelper : public IOUserClient {
     }
 };
 
-struct IOAVTimingData {
-    uint32_t fixed0[5];
-    uint32_t clockHz;
-    uint32_t hTotal;
-    uint32_t hActive;
-    uint32_t hBlank;
-    uint32_t hFrontPorch;
-    uint32_t hSyncWidth;
-    uint32_t hPolarity;
-    uint32_t vTotal;
-    uint32_t vActive;
-    uint32_t vBlank;
-    uint32_t vFrontPorch;
-    uint32_t vSyncWidth;
-    uint32_t vPolarity;
-    uint32_t fixed1[2];
-};
-static_assert(sizeof(IOAVTimingData) == 80, "IOAVVideoTimingElement data size");
-
 struct ExtSwapInfo {
     uint32_t swapID;
     uint32_t pad;
@@ -132,7 +113,7 @@ struct ExtSwapInfo {
 static_assert(sizeof(ExtSwapInfo) == 48, "IOMobileFramebufferLegacy::SwapInfoBlob");
 
 static OSDictionary *makePoint(uint32_t x, uint32_t y) {
-    OSDictionary *d = OSDictionary::withCapacity(2);
+    OSDictionary *d = OSDictionary::withCapacity(3);
     OSNumber *nx = OSNumber::withNumber(x, 32);
     OSNumber *ny = OSNumber::withNumber(y, 32);
     if (!d || !nx || !ny || !d->setObject("X", nx) || !d->setObject("Y", ny)) {
@@ -141,6 +122,14 @@ static OSDictionary *makePoint(uint32_t x, uint32_t y) {
     OSSafeReleaseNULL(nx);
     OSSafeReleaseNULL(ny);
     return d;
+}
+
+static bool putPoint(OSDictionary *dict, const char *key, uint32_t x, uint32_t y) {
+    OSDictionary *pt = makePoint(x, y);
+    if (!pt) return false;
+    const bool ok = dict->setObject(key, pt);
+    pt->release();
+    return ok;
 }
 
 static bool putNum(OSDictionary *dict, const char *key, uint64_t val, unsigned bits = 32u) {
@@ -374,16 +363,34 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         if (ctx) static_cast<Tb710fuExternalDisplay *>(ctx)->release();
     }
 
-    static void childNubWorker(thread_call_param_t p0, thread_call_param_t p1) {
+    static void childNubWorker(thread_call_param_t p0, thread_call_param_t) {
         auto *self = static_cast<Tb710fuExternalDisplay *>(p0);
-        auto *nub = static_cast<IOService *>(p1);
-        if (self && nub) {
-            if (!__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) && nub->attach(self)) {
-                nub->registerService();
+        if (!self) return;
+        if (!__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) && !self->childDisplay) {
+            const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+            OSObject *obj = (loaded == kOSReturnSuccess || loaded == kOSKextReturnStartStopError)
+                ? OSMetaClass::allocClassWithName("IODisplay")
+                : nullptr;
+            IOService *disp = OSDynamicCast(IOService, obj);
+            OSData *edid = OSDynamicCast(OSData, self->getProperty("NativeDisplayEDID"));
+            bool attached = false;
+            if (disp && edid && edid->getLength() >= 128u && disp->init()) {
+                const auto *b = static_cast<const uint8_t *>(edid->getBytesNoCopy());
+                disp->setProperty("IODisplayEDID", edid);
+                disp->setProperty("DisplayVendorID", static_cast<unsigned long long>((b[8] << 8) | b[9]), 32);
+                disp->setProperty("DisplayProductID", static_cast<unsigned long long>(b[10] | (b[11] << 8)), 32);
+                disp->setName("ExternalDisplay");
+                attached = disp->attach(self);
+                if (attached) {
+                    disp->retain();
+                    self->childDisplay = disp;
+                }
             }
+            printf("TB710FU ExtDisplay: IODisplay child %s (kext=%d)\n",
+                   attached ? "attached" : "failed", static_cast<int>(loaded));
+            OSSafeReleaseNULL(obj);
         }
-        if (nub) nub->release();
-        if (self) self->release();
+        self->release();
     }
 
     void setPowerWords(uint32_t on) {
@@ -434,6 +441,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     bool ensureScratchLocked(uint32_t width, uint32_t height) {
+        if (!width || !height || !(native_ufs_dpu_state >> 31)) return false;
         const uint32_t stride = (width * 4u + 63u) & ~63u;
         const uint64_t bytes = (static_cast<uint64_t>(stride) * height + 4095ull) & ~4095ull;
         if (bytes > static_cast<uint64_t>(kExtMaxPages) * 4096ull) return false;
@@ -517,7 +525,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     int mapDirectSurfaceLocked(OSObject *surface, IOMemoryDescriptor *memory) {
-        if (!surface || !memory || !pageList) return -1;
+        if (!surface || !memory || !pageList || !(native_ufs_dpu_state >> 31)) return -1;
         ++directClock;
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
             if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
@@ -584,6 +592,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
 
     void publishChildDisplayEdidLocked(OSData *edidData, uint32_t vendorId, uint32_t productId,
                                        const char *name) {
+        if (edidData) setProperty("NativeDisplayEDID", edidData);
         if (childDisplay) {
             if (edidData) childDisplay->setProperty("IODisplayEDID", edidData);
             childDisplay->setProperty("DisplayVendorID", vendorId, 32);
@@ -591,24 +600,9 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
             if (name && name[0]) childDisplay->setProperty("ProductName", name);
             return;
         }
-        IOService *nub = OSTypeAlloc(IOService);
-        if (!nub) return;
-        if (!nub->init()) {
-            nub->release();
-            return;
-        }
-        nub->setName("ExternalDisplay");
-        nub->setProperty("IOClass", "IODisplay");
-        nub->setProperty("DisplayVendorID", vendorId, 32);
-        nub->setProperty("DisplayProductID", productId, 32);
-        if (name && name[0]) nub->setProperty("ProductName", name);
-        if (edidData) nub->setProperty("IODisplayEDID", edidData);
-        childDisplay = nub;
-        if (childNubCall) {
+        if (edidData && edidData->getLength() >= 128u && childNubCall) {
             this->retain();
-            nub->retain();
-            if (thread_call_enter1(childNubCall, nub)) {
-                nub->release();
+            if (thread_call_enter(childNubCall)) {
                 this->release();
             }
         }
@@ -668,6 +662,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         OSArray *colors = OSArray::withCapacity(1);
         OSArray *timingColors = OSArray::withCapacity(1);
         OSArray *timings = OSArray::withCapacity(modeCount);
+        OSArray *preferredTimings = OSArray::withCapacity(1);
         OSDictionary *attributes = OSDictionary::withCapacity(16);
         OSDictionary *product = OSDictionary::withCapacity(8);
         OSDictionary *chromaticity = OSDictionary::withCapacity(3);
@@ -681,7 +676,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
 
         bool done = false;
         do {
-            if (!color || !colors || !timingColors || !timings || !attributes ||
+            if (!color || !colors || !timingColors || !timings || !preferredTimings || !attributes ||
                 !product || !chromaticity || !white) {
                 break;
             }
@@ -696,29 +691,40 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
             bool timingsOk = true;
             for (unsigned i = 0; i < modeCount; ++i) {
                 const Tb710fuDpTiming &m = modes[i];
-                IOAVTimingData td = {};
-                td.fixed0[0] = 1u;
-                td.clockHz = m.pixel_clock_khz * 1000u;
-                td.hTotal = static_cast<uint32_t>(m.h_active) + static_cast<uint32_t>(m.h_blank);
-                td.hActive = m.h_active;
-                td.hBlank = m.h_blank;
-                td.hFrontPorch = m.h_front_porch;
-                td.hSyncWidth = m.h_sync_width;
-                td.hPolarity = m.h_sync_neg ? 0u : 1u;
-                td.vTotal = static_cast<uint32_t>(m.v_active) + static_cast<uint32_t>(m.v_blank);
-                td.vActive = m.v_active;
-                td.vBlank = m.v_blank;
-                td.vFrontPorch = m.v_front_porch;
-                td.vSyncWidth = m.v_sync_width;
-                td.vPolarity = m.v_sync_neg ? 0u : 1u;
-                td.fixed1[0] = 1u;
-                td.fixed1[1] = 1u;
-                OSObject *te = native_legacy_ioav_timing(&td, 2u, 0u);
+                /* Exact macOS 27.3 (26C5035r) 80-byte IOAVVideoTimingElement payload layout
+                 * (verified against NativeLegacyDisplay.cpp, Caihong, and Sheng). */
+                uint8_t td[80] = {};
+                auto putW = [&](unsigned off, uint32_t val) { memcpy(td + off, &val, 4); };
+                const uint32_t hTotal = static_cast<uint32_t>(m.h_active) + static_cast<uint32_t>(m.h_blank);
+                const uint32_t vTotal = static_cast<uint32_t>(m.v_active) + static_cast<uint32_t>(m.v_blank);
+                const uint32_t hBp = (m.h_blank > m.h_front_porch + m.h_sync_width)
+                    ? (static_cast<uint32_t>(m.h_blank) - m.h_front_porch - m.h_sync_width) : 16u;
+                const uint32_t vBp = (m.v_blank > m.v_front_porch + m.v_sync_width)
+                    ? (static_cast<uint32_t>(m.v_blank) - m.v_front_porch - m.v_sync_width) : 4u;
+                const uint32_t hz = m.refresh_hz ? m.refresh_hz : 60u;
+
+                putW(4u,  hTotal);
+                putW(8u,  m.h_active);
+                putW(12u, m.h_sync_width);
+                putW(16u, hBp);
+                putW(20u, m.h_front_porch);
+                putW(28u, m.h_sync_neg ? 0u : 1u);
+                putW(36u, vTotal);
+                putW(40u, m.v_active);
+                putW(44u, m.v_sync_width);
+                putW(48u, vBp);
+                putW(52u, m.v_front_porch);
+                putW(56u, hz << 16);
+                putW(68u, m.pixel_clock_khz * 1000u);
+
+                OSObject *te = native_legacy_ioav_timing(td, 2u, 4u);
                 if (!te) { timingsOk = false; break; }
                 const uint32_t tid = static_cast<uint32_t>(kExtTimingBase + i);
-                setElemId(te, tid, (i == activeModeIdx) ? 0x7fffffffu : (0x100000u - i));
+                const uint32_t score = (i == activeModeIdx) ? 200000u : (100000u - i);
+                setElemId(te, tid, score);
                 native_legacy_ioav_timing_colors(te, timingColors);
                 if (!timings->setObject(te)) { te->release(); timingsOk = false; break; }
+                if (i == activeModeIdx) (void)preferredTimings->setObject(te);
                 te->release();
             }
             if (!timingsOk) break;
@@ -726,28 +732,38 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
             const uint32_t vendorId = eisaMfgId(mfg);
             const uint32_t physWmm = wCm ? (static_cast<uint32_t>(wCm) * 10u) : 600u;
             const uint32_t physHmm = hCm ? (static_cast<uint32_t>(hCm) * 10u) : 340u;
-            putStr(product, "ManufacturerID", mfg);
-            putStr(product, "ProductName", name);
-            putNum(product, "LegacyManufacturerID", vendorId);
-            putNum(product, "ProductID", prodId ? prodId : 0x7100u);
-            putNum(product, "SerialNumber", 0x710f0001u);
-            putNum(product, "WeekOfManufacture", 1u);
-            putNum(product, "YearOfManufacture", 2026u);
-            chromaticity->setObject("White", white);
+            if (!putStr(product, "ManufacturerID", mfg) ||
+                !putStr(product, "ProductName", name) ||
+                !putNum(product, "LegacyManufacturerID", vendorId) ||
+                !putNum(product, "ProductID", prodId ? prodId : 0x7100u) ||
+                !putNum(product, "SerialNumber", 0u)) break;
 
-            putNum(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(activeWidth) << 16) / activeHeight);
-            putNum(attributes, "NativeFormatHorizontalPixels", activeWidth);
-            putNum(attributes, "NativeFormatVerticalPixels", activeHeight);
-            putNum(attributes, "HorizontalAttributesInMillimeters", physWmm);
-            putNum(attributes, "VerticalAttributesInMillimeters", physHmm);
-            putNum(attributes, "MaxHorizontalImageSize", wCm ? wCm : 60u);
-            putNum(attributes, "MaxVerticalImageSize", hCm ? hCm : 34u);
-            attributes->setObject("ProductAttributes", product);
-            attributes->setObject("Chromaticity", chromaticity);
-            attributes->setObject("HasHDMILegacyEDIDInfo", kOSBooleanFalse);
+            if (!putPoint(chromaticity, "Red", 41943u, 21627u) ||
+                !putPoint(chromaticity, "Green", 19661u, 39322u) ||
+                !putPoint(chromaticity, "Blue", 9830u, 3932u) ||
+                !putNum(white, "Gamma", 144179u)) break;
+
+            if (!attributes->setObject("SupportsPQEOTF", kOSBooleanFalse) ||
+                !attributes->setObject("ProductAttributes", product) ||
+                !attributes->setObject("Chromaticity", chromaticity) ||
+                !attributes->setObject("DefaultColorSpaceIsSRGB", kOSBooleanTrue) ||
+                !attributes->setObject("DefaultWhitePoint", white) ||
+                !attributes->setObject("SupportsStandby", kOSBooleanTrue) ||
+                !attributes->setObject("HasHDMILegacyEDIDInfo", kOSBooleanFalse) ||
+                !putNum(attributes, "ContinuousFrequencySupport", 3u) ||
+                !putNum(attributes, "NativeFormatHorizontalPixels", activeWidth) ||
+                !putNum(attributes, "NativeFormatVerticalPixels", activeHeight) ||
+                !putNum(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(activeWidth) << 16) / activeHeight) ||
+                !putNum(attributes, "HorizontalAttributesInMillimeters", physWmm) ||
+                !putNum(attributes, "VerticalAttributesInMillimeters", physHmm)) break;
+            if (wCm && hCm) {
+                (void)putNum(attributes, "MaxHorizontalImageSize", wCm);
+                (void)putNum(attributes, "MaxVerticalImageSize", hCm);
+            }
 
             setProperty("ColorElements", colors);
             setProperty("TimingElements", timings);
+            if (preferredTimings->getCount() > 0u) setProperty("PreferredTimingElements", preferredTimings);
             setProperty("DisplayAttributes", attributes);
             setProperty("ProductAttributes", product);
             setProperty("NormalModeActive", kOSBooleanTrue);
@@ -767,6 +783,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         OSSafeReleaseNULL(chromaticity);
         OSSafeReleaseNULL(product);
         OSSafeReleaseNULL(attributes);
+        OSSafeReleaseNULL(preferredTimings);
         OSSafeReleaseNULL(timings);
         OSSafeReleaseNULL(timingColors);
         OSSafeReleaseNULL(colors);
@@ -1532,9 +1549,10 @@ public:
             return false;
         }
 
-        OSObject *surface = nullptr;
-        memcpy(&surface, bytes + kRequestSurfaces, sizeof(surface));
-        if (!surface || !surface->metaCast("IOSurface")) {
+        OSObject *surfaces[4] = {};
+        memcpy(surfaces, bytes + kRequestSurfaces, sizeof(surfaces));
+        OSObject *surface = surfaces[0];
+        if (!surface || surfaces[1] || surfaces[2] || surfaces[3] || !surface->metaCast("IOSurface")) {
             __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gExtStats[7], 3u, __ATOMIC_RELAXED);
             return false;
@@ -1679,13 +1697,9 @@ public:
         return kIOReturnSuccess;
     }
 
-    /* Slot 470 on macOS 26C5035r is IOMobileFramebufferLegacy::are_timings_enabled().
-     * Must answer false so disp_has_no_clients_gated does not inject dummy swaps. */
+    /* Slot 470 on macOS 26C5035r is IOMobileFramebufferLegacy::are_timings_enabled()
+     * (const getter). Must return false with ZERO side effects on swap queue state. */
     bool cancelSwapsAfterTimeout() override {
-        if (fenceTimer) fenceTimer->cancelTimeout();
-        fencedRequest = nullptr;
-        if (swapInFlight) finishInflightSwapLocked();
-        clearAllValidatedLocked();
         return false;
     }
 

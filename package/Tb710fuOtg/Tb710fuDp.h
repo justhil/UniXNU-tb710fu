@@ -928,31 +928,48 @@ static bool probeAuxWithPolarityLocked(bool reverse, bool dpOnly4Lane) {
     return auxDpcdRead(0x00000u, gDp.dpcd, 16u) >= 0;
 }
 
-static HotplugPending runBringupLocked() {
+static void finishDisconnectHardwareLocked() {
+    (void)DpScanout::stop();
+    if (gDp.mapped) {
+        /* NEVER touch DP P0 without pixel0_clk or DP LINK without link_clk (SM8650 NoC hang!). */
+        if (DpPhy::gPhy.pixelClkOn) {
+            wr(kP0 + kRegTpgMainCtrl, 0u);
+            wr(kP0 + kRegTimingEngineEn, 0u);
+            wr(kP0 + kRegBistEnable, 0u);
+        }
+        if (DpPhy::gPhy.linkClkOn) {
+            wr(kLink + kRegStateCtrl, 1u << 8); /* PUSH_IDLE */
+            IODelay(200);
+            wr(kLink + kRegMainlinkCtrl, 0u);
+        }
+    }
+    DpPhy::powerOff(false);
+    (void)Wcd939x::configure(gDp.orientation == 1u, false, true);
+    gDp.stage = 0;
+    gDp.lastErr = 0;
+    gDp.edidLen = 0;
+    gDp.modeCount = 0;
+    gDp.activeModeValid = false;
+    gDp.bistActive = false;
+    gDp.dpuRestarting = false;
+    gDp.trainedRateMbps = 0;
+    gDp.trainedLanes = 0;
+    gDp.autoFlipped = false;
+    printf("TB710FU DP: disconnected\n");
+}
+
+static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
+    if (outFinishDisconnect) *outFinishDisconnect = false;
     const bool dpPlugged = (gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u);
     if (!dpPlugged) {
         HotplugPending notify = {};
         if (gDp.stage > 0 || gDp.hotplugNotifiedPlug) {
-            (void)DpScanout::stop();
-            if (gDp.mapped) {
-                wr(kP0 + kRegTpgMainCtrl, 0u);
-                wr(kP0 + kRegTimingEngineEn, 0u);
-                wr(kP0 + kRegBistEnable, 0u);
-                wr(kLink + kRegMainlinkCtrl, 0u);
-            }
-            DpPhy::powerOff(false);
-            (void)Wcd939x::configure(gDp.orientation == 1u, false, true);
+            /* Phase 1 of unplug: mark disconnected and notify ExternalDisplay FIRST
+             * while pixel0_clk/link_clk are still ON so DPU stops and SMMU unmaps safely.
+             * Phase 2 (finishDisconnectHardwareLocked) runs AFTER dispatchHotplugUnlocked(). */
             gDp.stage = 0;
-            gDp.lastErr = 0;
-            gDp.edidLen = 0;
-            gDp.modeCount = 0;
-            gDp.activeModeValid = false;
-            gDp.bistActive = false;
-            gDp.trainedRateMbps = 0;
-            gDp.trainedLanes = 0;
-            gDp.autoFlipped = false;
             notify = takeHotplugNotificationLocked(false);
-            printf("TB710FU DP: disconnected\n");
+            if (outFinishDisconnect) *outFinishDisconnect = true;
         }
         return notify;
     }
@@ -1098,6 +1115,7 @@ static void dpWorker(void *, wait_result_t) {
         const bool retrain = gDp.retrainReq;
         gDp.retrainReq = false;
         HotplugPending pending = {};
+        bool finishDisconnect = false;
         if (retrain && gDp.hpdIrq != 0u && gDp.stage >= 4 &&
             gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u &&
             linkStillLockedLocked()) {
@@ -1107,7 +1125,7 @@ static void dpWorker(void *, wait_result_t) {
                 /* Force unplug/replug transition on explicit retrain */
                 gDp.hotplugNotifiedPlug = false;
             }
-            pending = runBringupLocked();
+            pending = runBringupLocked(&finishDisconnect);
         } else if (gDp.stage >= 4 && gDp.bistWanted != gDp.bistActive) {
             if (gDp.bistWanted) {
                 (void)DpScanout::stop();
@@ -1116,8 +1134,10 @@ static void dpWorker(void *, wait_result_t) {
                 else if (gDp.forceMode == 2) m = makeCeaMode(4u);
                 (void)programStreamLocked(m, true, true);
             } else {
-                wr(kP0 + kRegTpgMainCtrl, 0u);
-                wr(kP0 + kRegBistEnable, 0u);
+                if (gDp.mapped && DpPhy::gPhy.pixelClkOn) {
+                    wr(kP0 + kRegTpgMainCtrl, 0u);
+                    wr(kP0 + kRegBistEnable, 0u);
+                }
                 gDp.bistActive = false;
                 gDp.hotplugNotifiedPlug = false;
                 pending = takeHotplugNotificationLocked(true);
@@ -1125,6 +1145,14 @@ static void dpWorker(void *, wait_result_t) {
         }
         IOLockUnlock(gDp.lock);
         dispatchHotplugUnlocked(pending);
+        if (finishDisconnect) {
+            IOLockLock(gDp.lock);
+            const bool stillUnplugged = !(gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u);
+            if (stillUnplugged) {
+                finishDisconnectHardwareLocked();
+            }
+            IOLockUnlock(gDp.lock);
+        }
     }
 }
 
@@ -1450,7 +1478,7 @@ bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
     if (DpScanout::isActive()) (void)DpScanout::stop();
 
     /* Pause active DP video stream cleanly before switching pixel0_clk / MSA / TU */
-    if (DpPhy::gPhy.pllReady) {
+    if (DpPhy::gPhy.linkClkOn) {
         DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 1u << 8); /* PUSH_IDLE */
         IODelay(2000);
         DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 0u);
@@ -1507,7 +1535,7 @@ bool tb710fu_dp_dpu_stop(void) {
     if (!DpCtrl::gDp.lock) return true;
     IOLockLock(DpCtrl::gDp.lock);
     const bool ok = DpScanout::stop();
-    if (DpCtrl::gDp.mapped && DpPhy::gPhy.pllReady) {
+    if (DpCtrl::gDp.mapped && DpPhy::gPhy.linkClkOn) {
         DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 1u << 8); /* PUSH_IDLE */
         DpCtrl::gDp.dpuRestarting = true;
     }

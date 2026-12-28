@@ -267,12 +267,11 @@ static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t 
 
 static bool stop() {
     tb710fu_ext_vblank_enable(false);
-    if (!isActive() && !gScanout.mapped) return true;
+    if (!isActive() || !gScanout.mapped) return true;
     __atomic_store_n(&gScanout.active, 0u, __ATOMIC_SEQ_CST);
     for (unsigned i = 0; i < 500u && __atomic_load_n(&gScanout.inFlip, __ATOMIC_SEQ_CST) != 0u; ++i) {
         IODelay(20);
     }
-    if (!gScanout.mapped) return true;
 
     wr(kIntf0 + kIntfFrameLineEn, 0u);
     wr(kIntf0 + kIntfTimingEn, 0u);
@@ -322,21 +321,15 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
         return false;
     }
 
-    /* Inherit verified BGRA8888 linear format, unpack pattern, and ABL-tuned SM8650 QoS/LUT/CDP/CLK from VIG0 */
+    /* Always program explicit linear BGRA8888 format/unpack on DMA4/DMA5 (VIG0 may be
+     * actively scanning UBWC4 with swapped R/B unpack pattern); inherit only ABL-tuned
+     * SM8650 QoS/LUT/CDP/CLK defaults from VIG0. */
     const uint32_t tmpl = (rd(kSsppVig0 + kSsppSrcFormat) != 0u) ? kSsppVig0 : kSsppDma0;
-    uint32_t srcFmt = rd(tmpl + kSsppSrcFormat) & ~(3u << 30);
-    uint32_t unpackPat = rd(tmpl + kSsppUnpackPat);
-    uint32_t opModeBase = (rd(tmpl + kSsppSrcOpMode) & ~((1u << 22) | 1u)) | (1u << 31);
     uint32_t fetchCfg = rd(tmpl + kSsppFetchCfg) & ~(3u << 18);
-    if (srcFmt == 0u) {
-        srcFmt = 0x000237ffu;
-        unpackPat = 0x03020001u;
-        opModeBase = 0x80000000u;
-        fetchCfg = 0x87u;
-    }
-    gScanout.srcFmt     = srcFmt;
-    gScanout.unpackPat  = unpackPat;
-    gScanout.opModeBase = opModeBase;
+    if (fetchCfg == 0u) fetchCfg = 0x87u;
+    gScanout.srcFmt     = 0x000237ffu;
+    gScanout.unpackPat  = 0x03020001u;
+    gScanout.opModeBase = 0x80000000u;
     gScanout.fetchCfg   = fetchCfg;
     gScanout.dangerLut  = rd(kSsppVig0 + kSsppDangerLut);
     gScanout.safeLut    = rd(kSsppVig0 + kSsppSafeLut);

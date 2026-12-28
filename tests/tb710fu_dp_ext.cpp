@@ -108,6 +108,9 @@ static void initFakeRegions() {
     add(0x0af00000ULL, 0xa000u);  /* DISP_CC */
     add(0x0ae01000ULL, 0x8f000u); /* DPU 10.0 */
     add(0x0af54000ULL, 0x4000u);  /* DP0 controller */
+    add(0x00a8c000ULL, 0x4000u);  /* QUP1 SE3 I2C (WCD939x) */
+    add(0x00100000ULL, 0x100000u); /* GCC + TLMM stub space */
+    add(0x0f100000ULL, 0x200000u); /* TLMM GPIO */
 
     /* QMP DP PHY PLL lock + C_READY + PHY_STATUS */
     mmio32(0x088e8000ULL + 0x2000u + 0x1d0u) = 0x83u; /* kComCmnStatus: PLL_LOCK + bits[1:0] */
@@ -256,16 +259,24 @@ extern "C" int tb710fu_geni_write(Tb710fuGeni *, const uint8_t *buf, uint32_t le
     }
     return 0;
 }
-extern "C" int tb710fu_geni_write_read(Tb710fuGeni *, const uint8_t *tx, uint32_t txLen,
-                                       uint8_t *rx, uint32_t rxLen) {
-    if (tx && txLen == 1u && rx && rxLen) {
+extern "C" int tb710fu_geni_read(Tb710fuGeni *geni, const uint8_t *cmd, uint32_t cmdLen, uint32_t readLen) {
+    if (geni && cmd && cmdLen == 1u && readLen) {
         uint8_t curPage = gWcdRegs.count(0x0000u) ? gWcdRegs[0x0000u] : 0u;
-        for (uint32_t i = 0; i < rxLen; ++i) {
-            uint16_t fullReg = static_cast<uint16_t>((static_cast<uint16_t>(curPage) << 8) | (tx[0] + i));
-            rx[i] = gWcdRegs.count(fullReg) ? gWcdRegs[fullReg] : 0u;
+        for (uint32_t i = 0; i < readLen && i < 8u; ++i) {
+            uint16_t fullReg = static_cast<uint16_t>((static_cast<uint16_t>(curPage) << 8) | (cmd[0] + i));
+            geni->rx[i] = gWcdRegs.count(fullReg) ? gWcdRegs[fullReg] : 0u;
         }
+        geni->phase = Tb710fuGeniIdle;
     }
-    return 0;
+    return Tb710fuGeniOk;
+}
+extern "C" int tb710fu_geni_poll(Tb710fuGeni *geni) {
+    if (geni) geni->phase = Tb710fuGeniIdle;
+    return Tb710fuGeniOk;
+}
+extern "C" int tb710fu_geni_timeout(Tb710fuGeni *geni) {
+    if (geni) geni->phase = Tb710fuGeniIdle;
+    return Tb710fuGeniOk;
 }
 
 static void makeTestEdid256(uint8_t out[256]) {
@@ -457,6 +468,25 @@ static void testDpScanout() {
     assert(mmio32(intf0 + 0x000u) == 0u);
     assert(mmio32(intf0 + 0x25cu) == 0xf000fu);
 
+    /* 4b. Second stop() after active==0 (even with mapped==true) MUST NOT touch INTF_0/CTL_4
+     *     (regression test: writing INTF_0 after pixel0_clk is off causes SM8650 NoC hang!) */
+    mmio32(intf0 + 0x25cu) = 0xdeadbeefu;
+    mmio32(ctl4 + 0x018u) = 0x12345678u;
+    assert(DpScanout::stop());
+    assert(mmio32(intf0 + 0x25cu) == 0xdeadbeefu);
+    assert(mmio32(ctl4 + 0x018u) == 0x12345678u);
+
+    /* 4c. Even when internal VIG0 is actively scanning UBWC4 with swapped R/B unpack pattern,
+     *     external DMA4 MUST still program explicit linear BGRA8888 (0x000237ff / 0x03020001). */
+    mmio32(0x0ae01000ULL + 0x04000u + 0x030u) = (2u << 30) | 0x000237ffu;
+    mmio32(0x0ae01000ULL + 0x04000u + 0x034u) = 0x03000201u;
+    mmio32(0x0ae01000ULL + 0x04000u + 0x038u) = 0x80000001u;
+    assert(DpScanout::start(m1080, 0x18000000u, 1920u * 4u, false));
+    assert(mmio32(dma4 + 0x030u) == 0x000237ffu);
+    assert(mmio32(dma4 + 0x034u) == 0x03020001u);
+    assert(mmio32(dma4 + 0x038u) == 0x80000000u);
+    DpScanout::stop();
+
     /* 5. Ownership collision guard: if CTL_0 borrows DMA4, start() MUST refuse! */
     mmio32(0x0ae01000ULL + 0x15000u + 0x0fcu) = 0x03u | (1u << 4);
     assert(!DpScanout::start(m1080, 0x18000000u, 1920u * 4u, false));
@@ -534,6 +564,28 @@ static void testEdidStreamAndHotplug() {
     int dummyCtx = 42;
     tb710fu_dp_set_hotplug_cb(cb, &dummyCtx, ret, rel);
     assert(hpCalls == 1 && hpLastPlug == 1 && refCount == 0);
+
+    /* 4. Two-phase unplug: Phase 1 keeps pixel0_clk/link_clk alive while notifying ExternalDisplay,
+     *    Phase 2 guards DP P0 / DP LINK register writes by pixelClkOn / linkClkOn (NoC hang fix). */
+    assert(DpPhy::gPhy.pixelClkOn && DpPhy::gPhy.linkClkOn);
+    DpCtrl::gDp.hpdState = 0u;
+    bool finishDisconnect = false;
+    DpCtrl::HotplugPending unplugNotify = DpCtrl::runBringupLocked(&finishDisconnect);
+    assert(finishDisconnect);
+    assert(unplugNotify.valid && !unplugNotify.plug);
+    assert(DpPhy::gPhy.pixelClkOn && DpPhy::gPhy.linkClkOn);
+    DpCtrl::dispatchHotplugUnlocked(unplugNotify);
+    assert(hpCalls == 2 && hpLastPlug == 0 && refCount == 0);
+    DpCtrl::finishDisconnectHardwareLocked();
+    assert(!DpPhy::gPhy.pixelClkOn && !DpPhy::gPhy.linkClkOn && !DpPhy::gPhy.pllReady);
+
+    /* 4b. With pixelClkOn=false & linkClkOn=false, finishDisconnectHardwareLocked MUST NOT touch P0/LINK */
+    mmio32(0x0af54000ULL + 0x2000u + 0x004u) = 0xabcdef01u;
+    mmio32(0x0af54000ULL + 0x1000u + 0x000u) = 0xabcdef02u;
+    DpCtrl::finishDisconnectHardwareLocked();
+    assert(mmio32(0x0af54000ULL + 0x2000u + 0x004u) == 0xabcdef01u);
+    assert(mmio32(0x0af54000ULL + 0x1000u + 0x000u) == 0xabcdef02u);
+
     tb710fu_dp_clear_hotplug_cb(&dummyCtx);
     assert(refCount == 0);
 
@@ -609,8 +661,28 @@ static void testGopSupportStartAndExtAbiInvariants() {
     /* bgColor MUST be read from kRequestMasks + 8, never kRequestOptions + 0 */
     assert(extDisp.find("bytes + kRequestMasks + 8") != std::string::npos);
     assert(extDisp.find("memcpy(&bgColor, bytes + kRequestOptions") == std::string::npos);
-    /* Hardware INTF_0 VSync MUST be unmasked on hotplug IN */
+    /* Hardware INTF_0 VSync MUST be unmasked on hotplug IN & protected by IRQ spinlock */
     assert(extDisp.find("tb710fu_ext_vblank_enable(true)") != std::string::npos);
+    assert(gopSupp.find("vblankLockIrq()") != std::string::npos);
+    /* Exact 26C5035r 80-byte IOAVVideoTimingElement layout & timingStandard=4 (black-screen fix) */
+    assert(extDisp.find("putW(8u,  m.h_active)") != std::string::npos);
+    assert(extDisp.find("putW(40u, m.v_active)") != std::string::npos);
+    assert(extDisp.find("putW(56u, hz << 16)") != std::string::npos);
+    assert(extDisp.find("putW(68u, m.pixel_clock_khz * 1000u)") != std::string::npos);
+    assert(extDisp.find("native_legacy_ioav_timing(td, 2u, 4u)") != std::string::npos);
+    /* Proper Chromaticity RGB + DefaultWhitePoint + PreferredTimingElements + real IODisplay */
+    assert(extDisp.find("putPoint(chromaticity, \"Red\"") != std::string::npos);
+    assert(extDisp.find("\"DefaultWhitePoint\"") != std::string::npos);
+    assert(extDisp.find("\"PreferredTimingElements\"") != std::string::npos);
+    assert(extDisp.find("allocClassWithName(\"IODisplay\")") != std::string::npos);
+    assert(extDisp.find("setProperty(\"IOClass\", \"IODisplay\")") == std::string::npos);
+    /* Slot 470 (are_timings_enabled) MUST NOT clear swap queue state */
+    const auto posSlot470 = extDisp.find("bool cancelSwapsAfterTimeout() override {");
+    const auto posApply = extDisp.find("int applyStateRequest(");
+    assert(posSlot470 != std::string::npos && posApply != std::string::npos);
+    const std::string slot470Body = extDisp.substr(posSlot470, posApply - posSlot470);
+    assert(slot470Body.find("clearAllValidatedLocked") == std::string::npos);
+    assert(slot470Body.find("finishInflightSwapLocked") == std::string::npos);
     /* 16-slot SMMU expansion active in patch 0017 */
     assert(dpuPatch.find("kDpuSlots = 16") != std::string::npos);
 

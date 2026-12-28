@@ -156,6 +156,8 @@ struct State {
     bool rail;
     bool auxReady;
     bool pllReady;
+    bool linkClkOn;
+    bool pixelClkOn;
     bool reverse;
     bool dpOnly4Lane;
     uint32_t linkRateMbps;
@@ -355,6 +357,8 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     }
 
     /* Disable pixel & link clocks before reprogramming PLL on rate-downshift retries */
+    gPhy.pixelClkOn = false;
+    gPhy.linkClkOn = false;
     wr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr, rd(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr) & ~1u);
     wr(gPhy.dispCc, kDispCcDptx0LinkCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkCbcr) & ~1u);
     wr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr, rd(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr) & ~1u);
@@ -420,6 +424,7 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     (void)updateRcgr(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr, kDispCcDptx0LinkCfgRcgr, (1u << 8) | 1u);
     (void)enableCbcr(gPhy.dispCc, kDispCcDptx0LinkCbcr);
     (void)enableCbcr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr);
+    gPhy.linkClkOn = true;
 
     /* Lane bias & driver enable after link clock */
     uint32_t bias0, bias1, drvr0, drvr1;
@@ -518,9 +523,14 @@ static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps,
         wr(gPhy.dispCc, kDispCcDptx0Pixel0D, 0u);
     }
     if (!updateRcgr(gPhy.dispCc, kDispCcDptx0Pixel0CmdRcgr, kDispCcDptx0Pixel0CfgRcgr, cfg)) {
+        gPhy.pixelClkOn = false;
         return false;
     }
-    if (!enableCbcr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr)) return false;
+    if (!enableCbcr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr)) {
+        gPhy.pixelClkOn = false;
+        return false;
+    }
+    gPhy.pixelClkOn = true;
     if (outM) *outM = (uint32_t)m;
     if (outN) *outN = (uint32_t)n;
     return true;
@@ -536,6 +546,8 @@ static uint32_t clearAuxPhyIrq() {
 }
 
 static void disableLinkClocks() {
+    gPhy.pixelClkOn = false;
+    gPhy.linkClkOn = false;
     if (!gPhy.mapped) return;
     wr(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr, rd(gPhy.dispCc, kDispCcDptx0Pixel0Cbcr) & ~1u);
     (void)updateRcgr(gPhy.dispCc, kDispCcDptx0Pixel0CmdRcgr, kDispCcDptx0Pixel0CfgRcgr, 0u);

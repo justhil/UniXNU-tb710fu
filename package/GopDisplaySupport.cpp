@@ -2616,6 +2616,22 @@ Tb710fuExtVblankCb gExtVblankCb;
 void *gExtVblankCtx;
 volatile bool gExtVblankActive;
 volatile uint32_t gExtVblankCount;
+volatile bool gVblankRegLock;
+
+static inline bool vblankLockIrq(void)
+{
+    const bool prev = ml_set_interrupts_enabled(false);
+    while (__atomic_test_and_set(&gVblankRegLock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+    return prev;
+}
+
+static inline void vblankUnlockIrq(bool prev)
+{
+    __atomic_clear(&gVblankRegLock, __ATOMIC_RELEASE);
+    ml_set_interrupts_enabled(prev);
+}
 
 void vblankIrq(void *)
 {
@@ -2676,6 +2692,7 @@ void vblankSetLocked(bool on)
 {
     volatile uint32_t *regs = gVblankRegs;
     if (!regs || gVblankActive == on) return;
+    const bool irqPrev = vblankLockIrq();
     const uint32_t mask = regs[kVblankEnable / 4u];
     if (!on) regs[kVblankEnable / 4u] = mask & ~kVblankBit;
     regs[kVblankClear / 4u] = kVblankBit;
@@ -2686,6 +2703,7 @@ void vblankSetLocked(bool on)
         __asm__ volatile("dsb sy" ::: "memory");
     }
     gVblankActive = on;
+    vblankUnlockIrq(irqPrev);
 }
 }  // namespace
 
@@ -2703,6 +2721,7 @@ extern "C" void tb710fu_ext_vblank_enable(bool on)
     }
     volatile uint32_t *regs = gVblankRegs;
     if (!regs) return;
+    const bool irqPrev = vblankLockIrq();
     const uint32_t mask = regs[kVblankEnable / 4u];
     if (on) {
         regs[kVblankClear / 4u] = kExtVblankBit;
@@ -2716,6 +2735,7 @@ extern "C" void tb710fu_ext_vblank_enable(bool on)
         regs[kVblankClear / 4u] = kExtVblankBit;
         __asm__ volatile("dsb sy" ::: "memory");
     }
+    vblankUnlockIrq(irqPrev);
 }
 
 extern "C" uint32_t tb710fu_ext_vblank_count(void)
