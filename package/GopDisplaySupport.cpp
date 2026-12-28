@@ -712,16 +712,26 @@ int panelFitSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     return 0;
 }
 
+extern "C" uint32_t native_ufs_dpu_live(unsigned reg) __attribute__((weak_import));
+
 int panelDeliverySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     // No surface identifiers, addresses or samples. The counters are independent:
     // compare two snapshots within the same boot and ignore a wrapped counter.
-    char out[544];
+    uint32_t smmuSctlr = 0xffffffffu, smmuFsr = 0xffffffffu, smmuFarLo = 0u, smmuFsynr = 0u;
+    if (&native_ufs_dpu_live != nullptr) {
+        smmuSctlr = native_ufs_dpu_live(0u);
+        smmuFsr   = native_ufs_dpu_live(1u);
+        smmuFarLo = native_ufs_dpu_live(2u);
+        smmuFsynr = native_ufs_dpu_live(4u);
+    }
+    char out[640];
     const int size = snprintf(out, sizeof(out),
         "mode=%d direct=%u ubwc=%llu linear=%llu rotated=%u partial=%u scaled=%u "
         "cpu8=%u cpu16=%u gpu8=%u gpu16=%u handoffs=%u flags=%u sw=%u sh=%u dw=%u dh=%u "
         "format_refused=%u mapfail=%u retired=%u missed8=%u "
-        "fit=%d inset_requests=%u inset_x=%u inset_y=%u",
+        "fit=%d inset_requests=%u inset_x=%u inset_y=%u "
+        "smmu=(sctlr=0x%x fsr=0x%x far=0x%x fsynr=0x%x)",
         __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED), native_legacy_formats[5],
         (unsigned long long)__atomic_load_n(&gUbwcStats[5], __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gUbwcStats[6], __ATOMIC_RELAXED),
@@ -731,7 +741,8 @@ int panelDeliverySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
         native_legacy_transform[6], native_legacy_transform[7], native_legacy_transform[8],
         native_legacy_formats[3], native_legacy_direct[2], native_legacy_swapstat[11], native_legacy_direct[13],
         __atomic_load_n(&gPanelFit, __ATOMIC_RELAXED), __atomic_load_n(&gInsetRequests, __ATOMIC_RELAXED),
-        __atomic_load_n(&gInsetX, __ATOMIC_RELAXED), __atomic_load_n(&gInsetY, __ATOMIC_RELAXED));
+        __atomic_load_n(&gInsetX, __ATOMIC_RELAXED), __atomic_load_n(&gInsetY, __ATOMIC_RELAXED),
+        smmuSctlr, smmuFsr, smmuFarLo, smmuFsynr);
     if (size < 0 || size_t(size) >= sizeof(out)) return EOVERFLOW;
     return SYSCTL_OUT(req, out, size_t(size) + 1);
 }
@@ -1710,11 +1721,18 @@ void applyBlankBacklight(thread_call_param_t, thread_call_param_t)
                 absolutetime_to_nanoseconds(nowTicks - sleepTicks, &elapsedNs);
             }
             if (elapsedNs < kBlankLockScreenSuppressNs) {
-                /* Keep gBlankOwnsOff set so a real wake after the lock-screen
-                 * suppression window still turns the backlight back ON. */
+                /* Keep gBlankOwnsOff set and schedule a deferred re-check right after
+                 * the 12 s suppression window expires so software/caffeinate/hotplug
+                 * wakes never leave the backlight stranded OFF when gBlankDesired stays 1. */
                 if (!__atomic_exchange_n(&gBlankSuppressedLogged, 1u, __ATOMIC_ACQ_REL)) {
                     printf("TB710FU GopDisplay: suppressing lock-screen wake (%llu ms after blank sleep) -> backlight stays OFF\n",
                            (unsigned long long)(elapsedNs / 1000000ULL));
+                }
+                if (gBlankBacklightCall) {
+                    const uint64_t remMs = (kBlankLockScreenSuppressNs - elapsedNs) / 1000000ULL + 50ULL;
+                    uint64_t deadline = 0;
+                    clock_interval_to_deadline((uint32_t)remMs, kMillisecondScale, &deadline);
+                    thread_call_enter_delayed(gBlankBacklightCall, deadline);
                 }
                 return;
             }

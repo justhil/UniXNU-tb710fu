@@ -75,9 +75,11 @@ OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t depth, uint32
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
 extern volatile uint32_t native_ufs_dpu_state;
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
+vm_offset_t phystokv(uint64_t pa);
+boolean_t pmap_valid_address(uint64_t physical);
 
 IOService *tb710fu_external_display_allocate(void);
-void tb710fu_ext_display_stats(uint32_t out[16]);
+void tb710fu_ext_display_stats(uint32_t out[20]);
 }
 
 class Tb710fuExternalDisplay;
@@ -260,7 +262,7 @@ static bool convertRghaToBgra(void *dst, uint64_t dstLen, uint64_t dstStride,
     return true;
 }
 
-static volatile uint32_t gExtStats[16];
+static volatile uint32_t gExtStats[20];
 
 static inline void extCrashMark(const char *tag) {
     if (&tb710fu_crash_mark != nullptr && tag) tb710fu_crash_mark(tag);
@@ -592,54 +594,78 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         return false;
     }
 
+    void recordSampleValues(uint32_t px0, uint32_t pxMid, uint32_t nz) {
+        __atomic_fetch_add(&gExtStats[12], 1u, __ATOMIC_RELAXED);
+        if (nz) __atomic_fetch_add(&gExtStats[13], 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gExtStats[14], px0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gExtStats[15], pxMid, __ATOMIC_RELAXED);
+    }
+
+    static bool shouldSampleFlipNow() {
+        const uint32_t flipNo = __atomic_load_n(&gExtStats[8], __ATOMIC_RELAXED);
+        return flipNo <= 4u || flipNo == 10u || (flipNo % 120u) == 0u;
+    }
+
+    static bool readDescriptorWordPhys(IOMemoryDescriptor *memory, uint64_t byteOff,
+                                       bool uncached, uint32_t *out) {
+        if (!memory || !out || byteOff + 4ull > memory->getLength()) return false;
+        IOByteCount segLen = 0;
+        const addr64_t pa = memory->getPhysicalSegment(byteOff, &segLen, kIOMemoryMapperNone);
+        if (!pa || segLen < 4u || !pmap_valid_address(pa)) return false;
+        const vm_offset_t kv = phystokv(pa);
+        if (!kv) return false;
+        if (!uncached) {
+            flush_dcache64(static_cast<addr64_t>(kv & ~63ull), 64u, 0);
+        }
+        memcpy(out, reinterpret_cast<const void *>(kv), 4u);
+        return true;
+    }
+
     void samplePixelsOnce(IOMemoryDescriptor *memory, uint32_t stride, uint32_t w, uint32_t h,
                           bool uncached) {
-        const uint32_t flipNo = __atomic_load_n(&gExtStats[8], __ATOMIC_RELAXED);
-        if (flipNo != 0u && flipNo != 1u && flipNo != 10u && (flipNo % 120u) != 0u) return;
-        if (!memory || !stride || !w || !h) return;
-        const IOOptionBits mapOpts = static_cast<IOOptionBits>(kIOMapAnywhere) |
-                                     static_cast<IOOptionBits>(kIOMapReadOnly) |
-                                     static_cast<IOOptionBits>(uncached ? kIOMapInhibitCache : kIOMapCopybackCache);
-        IOMemoryMap *m = memory->map(mapOpts);
-        if (!m) return;
-        const auto *base = reinterpret_cast<const uint8_t *>(m->getVirtualAddress());
-        const IOByteCount len = m->getLength();
-        if (base && len >= 16u) {
-            if (!uncached) {
-                /* Read-only cache invalidate is unnecessary for WB coherent CPU writes,
-                 * but GPU writes to normal cacheable RAM require clean+invalidate before
-                 * CPU readback so we see GPU-rendered pixels instead of stale cache lines. */
-                flush_dcache64(static_cast<addr64_t>(m->getVirtualAddress()), 64u, 0);
+        if (!shouldSampleFlipNow() || !memory || !stride || !w || !h) return;
+        const uint64_t midOff = static_cast<uint64_t>(h / 2u) * stride + (w / 2u) * 4ull;
+        const uint64_t offs[4] = {
+            0ull,
+            static_cast<uint64_t>(h / 4u) * stride + (w / 4u) * 4ull,
+            midOff,
+            static_cast<uint64_t>((h * 3u) / 4u) * stride + ((w * 3u) / 4u) * 4ull
+        };
+        uint32_t px0 = 0u, pxMid = 0u, nz = 0u;
+        bool okAny = false;
+        for (unsigned i = 0; i < 4u; ++i) {
+            uint32_t v = 0u;
+            if (readDescriptorWordPhys(memory, offs[i], uncached, &v)) {
+                okAny = true;
+                if (i == 0u) px0 = v;
+                if (i == 2u) pxMid = v;
+                if ((v & 0x00ffffffu) != 0u) ++nz;
             }
-            uint32_t px0 = 0u, pxMid = 0u, nz = 0u;
-            memcpy(&px0, base, 4u);
-            const uint64_t midOff = (static_cast<uint64_t>(h / 2u) * stride + (w / 2u) * 4ull);
-            if (midOff + 4ull <= len) {
-                if (!uncached) flush_dcache64(static_cast<addr64_t>(m->getVirtualAddress() + midOff), 64u, 0);
-                memcpy(&pxMid, base + midOff, 4u);
-            }
-            const uint64_t offs[4] = {
-                0ull,
-                (static_cast<uint64_t>(h / 4u) * stride + (w / 4u) * 4ull),
-                midOff,
-                (static_cast<uint64_t>((h * 3u) / 4u) * stride + ((w * 3u) / 4u) * 4ull)
-            };
-            for (unsigned i = 0; i < 4u; ++i) {
-                if (offs[i] + 4ull <= len) {
-                    if (!uncached && offs[i] != 0ull && offs[i] != midOff) {
-                        flush_dcache64(static_cast<addr64_t>(m->getVirtualAddress() + offs[i]), 64u, 0);
-                    }
-                    uint32_t v = 0u;
-                    memcpy(&v, base + offs[i], 4u);
-                    if ((v & 0x00ffffffu) != 0u) ++nz;
-                }
-            }
-            __atomic_fetch_add(&gExtStats[12], 1u, __ATOMIC_RELAXED);
-            if (nz) __atomic_fetch_add(&gExtStats[13], 1u, __ATOMIC_RELAXED);
-            __atomic_store_n(&gExtStats[14], px0, __ATOMIC_RELAXED);
-            __atomic_store_n(&gExtStats[15], pxMid, __ATOMIC_RELAXED);
         }
-        m->release();
+        if (okAny) recordSampleValues(px0, pxMid, nz);
+    }
+
+    void sampleBufferVaOnce(const void *bufVa, uint64_t bufLen, uint32_t stride, uint32_t w, uint32_t h) {
+        if (!shouldSampleFlipNow() || !bufVa || bufLen < 16ull || !stride || !w || !h) return;
+        const auto *base = static_cast<const uint8_t *>(bufVa);
+        const uint64_t midOff = static_cast<uint64_t>(h / 2u) * stride + (w / 2u) * 4ull;
+        const uint64_t offs[4] = {
+            0ull,
+            static_cast<uint64_t>(h / 4u) * stride + (w / 4u) * 4ull,
+            midOff,
+            static_cast<uint64_t>((h * 3u) / 4u) * stride + ((w * 3u) / 4u) * 4ull
+        };
+        uint32_t px0 = 0u, pxMid = 0u, nz = 0u;
+        for (unsigned i = 0; i < 4u; ++i) {
+            if (offs[i] + 4ull <= bufLen) {
+                uint32_t v = 0u;
+                memcpy(&v, base + offs[i], 4u);
+                if (i == 0u) px0 = v;
+                if (i == 2u) pxMid = v;
+                if ((v & 0x00ffffffu) != 0u) ++nz;
+            }
+        }
+        recordSampleValues(px0, pxMid, nz);
     }
 
     bool publishEdidPropertiesLocked() {
@@ -1017,11 +1043,16 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         if (isBlank || isBgOnly || !surface) {
             const uint32_t fillArgb = isBgOnly ? (bgColor | 0xff000000u) : 0xff000000u;
             fillScratchSolidLocked(fillArgb);
+            if (scratchBuf) {
+                sampleBufferVaOnce(scratchBuf->getBytesNoCopy(), scratchBytes,
+                                   scratchStride, activeWidth, activeHeight);
+            }
             pendingSlot = -1;
             pendingFrameAtFlip = tb710fu_dp_dpu_frame_count();
             pendingStartAbs = mach_absolute_time();
             (void)tb710fu_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, !isBgOnly);
             __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gExtStats[16], 1u, __ATOMIC_RELAXED);
             return true;
         }
 
@@ -1035,7 +1066,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
 
         if (fmt == kFormatRGhA) {
             if (!ensureScratchLocked(activeWidth, activeHeight) || !scratchBuf) return false;
-            IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+            IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapDefaultCache);
             if (!view) return false;
             const uint32_t copyW = (sw < activeWidth) ? sw : activeWidth;
             const uint32_t copyH = (sh < activeHeight) ? sh : activeHeight;
@@ -1045,6 +1076,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
                 flush_dcache64(static_cast<addr64_t>(view->getVirtualAddress()),
                                static_cast<unsigned>(view->getLength()), 0);
                 if (convertRghaToBgra(dst, scratchBytes, scratchStride, src, view->getLength(), sStride, copyW, copyH)) {
+                    sampleBufferVaOnce(dst, scratchBytes, scratchStride, copyW, copyH);
                     clean_dcache64(reinterpret_cast<addr64_t>(dst),
                                    static_cast<unsigned>(static_cast<uint64_t>(scratchStride) * copyH), 0);
                 }
@@ -1055,6 +1087,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
             pendingStartAbs = mach_absolute_time();
             (void)tb710fu_dp_dpu_flip(scratchIova, scratchStride, copyW, copyH, false);
             __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gExtStats[17], 1u, __ATOMIC_RELAXED);
             return true;
         }
 
@@ -1073,12 +1106,13 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
             if (__atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED) == 0u) {
                 extCrashMark("ext:flip0");
             }
+            __atomic_fetch_add(&gExtStats[18], 1u, __ATOMIC_RELAXED);
             return true;
         }
 
         /* Fallback CPU copy into slot 11 scratch */
         if (!ensureScratchLocked(activeWidth, activeHeight) || !scratchBuf) return false;
-        IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+        IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapDefaultCache);
         if (!view) return false;
         const uint32_t copyW = (sw < activeWidth) ? sw : activeWidth;
         const uint32_t copyH = (sh < activeHeight) ? sh : activeHeight;
@@ -1092,6 +1126,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
                        src + static_cast<uint64_t>(y) * sStride,
                        static_cast<size_t>(copyW) * 4u);
             }
+            sampleBufferVaOnce(dst, scratchBytes, scratchStride, copyW, copyH);
             clean_dcache64(reinterpret_cast<addr64_t>(dst),
                            static_cast<unsigned>(static_cast<uint64_t>(scratchStride) * copyH), 0);
         }
@@ -1101,6 +1136,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         pendingStartAbs = mach_absolute_time();
         (void)tb710fu_dp_dpu_flip(scratchIova, scratchStride, copyW, copyH, false);
         __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gExtStats[19], 1u, __ATOMIC_RELAXED);
         return true;
     }
 
@@ -1859,9 +1895,9 @@ extern "C" bool tb710fu_ext_display_is_registered(void) {
     return inst != nullptr && inst->isServiceRegistered();
 }
 
-extern "C" void tb710fu_ext_display_stats(uint32_t out[16]) {
+extern "C" void tb710fu_ext_display_stats(uint32_t out[20]) {
     if (!out) return;
-    for (unsigned i = 0; i < 16u; ++i) {
+    for (unsigned i = 0; i < 20u; ++i) {
         out[i] = __atomic_load_n(&gExtStats[i], __ATOMIC_RELAXED);
     }
 }

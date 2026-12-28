@@ -592,6 +592,13 @@ static void readClockDbg(uint32_t out[12]) {
     out[11] = rd(gPhy.dispCc, kDispCcDptx0AuxCbcr);
 }
 
+static void pulseStreamMisr() {
+    if (!gPhy.mapped) return;
+    /* Upstream msm_dp_catalog_ctrl_config_misc / qmp_v6 DP_PHY_MISR_CTRL (0xc0): 0x3 -> 0x1 */
+    wr(gPhy.qmp, kOffDpPhy + 0x0c0u, 0x03u);
+    wr(gPhy.qmp, kOffDpPhy + 0x0c0u, 0x01u);
+}
+
 static void powerOff(bool keepAux = false) {
     if (gPhy.mapped) {
         disableLinkClocks();

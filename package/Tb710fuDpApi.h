@@ -60,7 +60,7 @@ bool     tb710fu_dp_set_sink_power(bool on);
 void     tb710fu_ext_vblank_register(void (*cb)(uint64_t absTime, uint64_t contTime, void *ctx), void *ctx);
 void     tb710fu_ext_vblank_enable(bool on);
 uint32_t tb710fu_ext_vblank_count(void);
-void     tb710fu_ext_display_stats(uint32_t out[16]);
+void     tb710fu_ext_display_stats(uint32_t out[20]);
 void     tb710fu_ext_display_publish_dt(void);
 bool     tb710fu_ext_display_is_registered(void);
 void     tb710fu_gop_note_ext_hotplug(void);

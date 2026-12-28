@@ -46,13 +46,16 @@ constexpr uint32_t kSsppSrcXy        = 0x008u;
 constexpr uint32_t kSsppOutSize      = 0x00cu;
 constexpr uint32_t kSsppOutXy        = 0x010u;
 constexpr uint32_t kSsppSrc0Addr     = 0x014u;
+constexpr uint32_t kSsppSrc1Addr     = 0x018u;
 constexpr uint32_t kSsppSrc2Addr     = 0x01cu;
+constexpr uint32_t kSsppSrc3Addr     = 0x020u;
 constexpr uint32_t kSsppSrcYstride0  = 0x024u;
 constexpr uint32_t kSsppSrcYstride1  = 0x028u;
 constexpr uint32_t kSsppSrcFormat    = 0x030u;
 constexpr uint32_t kSsppUnpackPat    = 0x034u;
 constexpr uint32_t kSsppSrcOpMode    = 0x038u;
-constexpr uint32_t kSsppConstColor   = 0x044u; /* SRC_CONSTANT_COLOR on SM8650 DPU 10.0 */
+constexpr uint32_t kSsppConstColor   = 0x03cu; /* SRC_CONSTANT_COLOR on SM8650 DPU 10.0 */
+constexpr uint32_t kSsppUbwcStatic   = 0x044u; /* UBWC_STATIC_CTRL (0 for linear DMA4/5) */
 constexpr uint32_t kSsppFetchCfg     = 0x048u;
 constexpr uint32_t kSsppDangerLut    = 0x060u;
 constexpr uint32_t kSsppSafeLut      = 0x064u;
@@ -60,9 +63,17 @@ constexpr uint32_t kSsppQosCtrl      = 0x06cu;
 constexpr uint32_t kSsppCreqLut0     = 0x074u;
 constexpr uint32_t kSsppCreqLut1     = 0x078u;
 constexpr uint32_t kSsppExclRecCtrl  = 0x0b4u;
+constexpr uint32_t kSsppPixExtC0Lr   = 0x100u;
+constexpr uint32_t kSsppPixExtC0Tb   = 0x104u;
+constexpr uint32_t kSsppPixExtC0Req  = 0x108u;
+constexpr uint32_t kSsppPixExtC1Lr   = 0x110u;
+constexpr uint32_t kSsppPixExtC1Tb   = 0x114u;
+constexpr uint32_t kSsppPixExtC1Req  = 0x118u;
+constexpr uint32_t kSsppPixExtC3Lr   = 0x120u;
+constexpr uint32_t kSsppPixExtC3Tb   = 0x124u;
+constexpr uint32_t kSsppPixExtC3Req  = 0x128u;
 constexpr uint32_t kSsppCdpCntl      = 0x134u;
-constexpr uint32_t kSsppErrStatus    = 0x138u;
-constexpr uint32_t kSsppUbwcErr      = 0x170u;
+constexpr uint32_t kSsppErrStatus    = 0x138u; /* UBWC_ERROR_STATUS (W1C bit 31) */
 constexpr uint32_t kSsppFp16Csc      = 0x200u;
 constexpr uint32_t kSsppClkCtrl      = 0x330u;
 constexpr uint32_t kSsppUcscCtrl     = 0x700u;
@@ -162,6 +173,7 @@ struct State {
     uint32_t outW;
     uint32_t outH;
     uint32_t curIova;
+    uint32_t safeIova;
     uint32_t curStride;
     uint32_t srcFmt;
     uint32_t unpackPat;
@@ -257,18 +269,26 @@ static uint32_t checkOwnership(bool dual) {
 
 static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t fullW, uint32_t h,
                         uint32_t iova, uint32_t stride, bool solidBlack) {
-    wr(sspp + kSsppSrcSize, (h << 16) | sliceW);
+    /* CRITICAL: NEVER write 0u into SSPP_SRC0_ADDR! IOVA 0x00001000 is unmapped in
+     * the shared DPU SMMU stage-1 table; any SSPP/CDP read at 0u faults gDpuCb.
+     * Always keep a valid mapped IOVA (scratchIova or the 1 GiB identity block 0x80000000). */
+    const uint32_t validIova = iova ? iova : (gScanout.safeIova ? gScanout.safeIova : 0x80000000u);
+    const uint32_t sliceSize = (h << 16) | sliceW;
+    wr(sspp + kSsppSrcSize, sliceSize);
     wr(sspp + kSsppSrcImgSize, (h << 16) | fullW);
     wr(sspp + kSsppSrcXy, srcX);
-    wr(sspp + kSsppOutSize, (h << 16) | sliceW);
+    wr(sspp + kSsppOutSize, sliceSize);
     wr(sspp + kSsppOutXy, 0u);
-    wr(sspp + kSsppSrc0Addr, solidBlack ? 0u : iova);
+    wr(sspp + kSsppSrc0Addr, validIova);
+    wr(sspp + kSsppSrc1Addr, 0u);
     wr(sspp + kSsppSrc2Addr, 0u);
+    wr(sspp + kSsppSrc3Addr, 0u);
     wr(sspp + kSsppSrcYstride0, stride);
     wr(sspp + kSsppSrcYstride1, 0u);
     wr(sspp + kSsppSrcFormat, gScanout.srcFmt);
     wr(sspp + kSsppUnpackPat, gScanout.unpackPat);
     wr(sspp + kSsppConstColor, 0u);
+    wr(sspp + kSsppUbwcStatic, 0u);
     wr(sspp + kSsppFetchCfg, gScanout.fetchCfg);
     wr(sspp + kSsppDangerLut, gScanout.dangerLut);
     wr(sspp + kSsppSafeLut, gScanout.safeLut);
@@ -276,8 +296,19 @@ static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t 
     wr(sspp + kSsppCreqLut0, gScanout.creqLut0);
     wr(sspp + kSsppCreqLut1, gScanout.creqLut1);
     wr(sspp + kSsppExclRecCtrl, 0u);
-    wr(sspp + kSsppCdpCntl, gScanout.cdpCntl);
-    wr(sspp + kSsppUbwcErr, 0u);
+    /* Required whenever OP_PE_OVERRIDE (bit 31) is set; cold-reset DMA4/5 has REQ=0. */
+    wr(sspp + kSsppPixExtC0Lr, 0u);
+    wr(sspp + kSsppPixExtC0Tb, 0u);
+    wr(sspp + kSsppPixExtC0Req, sliceSize);
+    wr(sspp + kSsppPixExtC1Lr, 0u);
+    wr(sspp + kSsppPixExtC1Tb, 0u);
+    wr(sspp + kSsppPixExtC1Req, sliceSize);
+    wr(sspp + kSsppPixExtC3Lr, 0u);
+    wr(sspp + kSsppPixExtC3Tb, 0u);
+    wr(sspp + kSsppPixExtC3Req, sliceSize);
+    /* Keep CDP speculative prefetch disabled (0u) on linear external DMA4/DMA5 pipes. */
+    wr(sspp + kSsppCdpCntl, 0u);
+    wr(sspp + kSsppErrStatus, 1u << 31);
     wr(sspp + kSsppFp16Csc, 0u);
     wr(sspp + kSsppUcscCtrl, 0u);
     wr(sspp + kSsppClkCtrl, gScanout.clkCtrl);
@@ -409,6 +440,7 @@ static bool stop() {
 
     gScanout.dual = false;
     gScanout.curIova = 0u;
+    gScanout.safeIova = 0u;
     gScanout.curStride = 0u;
     gScanout.detachSubmitted = false;
     gScanout.detachLatched = false;
@@ -453,9 +485,11 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     gScanout.qosCtrl    = rd(kSsppVig0 + kSsppQosCtrl);
     gScanout.creqLut0   = rd(kSsppVig0 + kSsppCreqLut0);
     gScanout.creqLut1   = rd(kSsppVig0 + kSsppCreqLut1);
-    gScanout.cdpCntl    = rd(kSsppVig0 + kSsppCdpCntl);
+    gScanout.cdpCntl    = 0u;
     gScanout.clkCtrl    = rd(kSsppVig0 + kSsppClkCtrl);
 
+    if (iova != 0u) gScanout.safeIova = iova;
+    const uint32_t effIova = iova ? iova : (gScanout.safeIova ? gScanout.safeIova : 0x80000000u);
     const uint32_t effStride = stride ? stride : ((w * 4u + 63u) & ~63u);
     const bool useBlack = solidBlack || (iova == 0u);
     const uint32_t sliceW = dual ? (w / 2u) : w;
@@ -464,9 +498,9 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     IODelay(1000);
 
     /* 1. Program SSPP_DMA4 (and SSPP_DMA5 if dual-LM > 2560px) */
-    programPipe(kSsppDma4, 0u, sliceW, w, h, iova, effStride, useBlack);
+    programPipe(kSsppDma4, 0u, sliceW, w, h, effIova, effStride, useBlack);
     if (dual) {
-        programPipe(kSsppDma5, sliceW, w - sliceW, w, h, iova, effStride, useBlack);
+        programPipe(kSsppDma5, sliceW, w - sliceW, w, h, effIova, effStride, useBlack);
     }
 
     /* 2. Program LM_4 (and LM_5 if dual) with opaque Stage-0 blend */
@@ -568,7 +602,7 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     gScanout.dual = dual;
     gScanout.outW = w;
     gScanout.outH = h;
-    gScanout.curIova = useBlack ? 0u : iova;
+    gScanout.curIova = effIova;
     gScanout.curStride = effStride;
     gScanout.dmaErrs = 0u;
     gScanout.detachSubmitted = false;
@@ -597,6 +631,8 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
     const uint32_t w = width ? width : gScanout.outW;
     const uint32_t h = height ? height : gScanout.outH;
     const bool useBlack = solidBlack || (iova == 0u);
+    if (iova != 0u) gScanout.safeIova = iova;
+    const uint32_t effIova = iova ? iova : (gScanout.safeIova ? gScanout.safeIova : 0x80000000u);
     const uint32_t effStride = stride ? stride : ((w * 4u + 63u) & ~63u);
     const bool dual = gScanout.dual;
     const uint32_t sliceW = dual ? (w / 2u) : w;
@@ -606,7 +642,7 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
         gScanout.dmaErrs++;
         wr(kSsppDma4 + kSsppErrStatus, 1u << 31);
     }
-    programPipe(kSsppDma4, 0u, sliceW, w, h, iova, effStride, useBlack);
+    programPipe(kSsppDma4, 0u, sliceW, w, h, effIova, effStride, useBlack);
     uint32_t flush = kCtlFlushDma4 | kCtlFlushLm4 | kCtlFlushCtl;
     if (dual) {
         const uint32_t err5 = rd(kSsppDma5 + kSsppErrStatus);
@@ -614,11 +650,11 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
             gScanout.dmaErrs++;
             wr(kSsppDma5 + kSsppErrStatus, 1u << 31);
         }
-        programPipe(kSsppDma5, sliceW, w - sliceW, w, h, iova, effStride, useBlack);
+        programPipe(kSsppDma5, sliceW, w - sliceW, w, h, effIova, effStride, useBlack);
         flush |= kCtlFlushDma5 | kCtlFlushLm5;
     }
     wr(kCtl4 + kCtlFlush, flush);
-    gScanout.curIova = useBlack ? 0u : iova;
+    gScanout.curIova = effIova;
     gScanout.curStride = effStride;
     __atomic_fetch_add(&gScanout.liveFlips, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);

@@ -439,17 +439,31 @@ static void testDpScanout() {
     assert(mmio32(intf0 + 0x024u) == 0x0012d09fu);
     assert(mmio32(intf0 + 0x03cu) == 0x041f0060u);
 
-    /* Verify DMA4 copied all ABL-tuned SM8650 QoS/LUT/CDP/CLK registers from VIG0 */
+    /* Verify DMA4 copied ABL-tuned SM8650 QoS/LUT/CLK registers from VIG0, keeps CDP prefetch OFF,
+     * clears UBWC_STATIC_CTRL (0x44), and programs PE_OVERRIDE SW_PIX_EXT_*_REQ = sliceSize */
     const uint64_t dma4 = 0x0ae01000ULL + 0x2c000u;
     assert(mmio32(dma4 + 0x014u) == 0x18000000u);
+    assert(mmio32(dma4 + 0x03cu) == 0u);
     assert(mmio32(dma4 + 0x044u) == 0u);
     assert(mmio32(dma4 + 0x060u) == 0x11223344u);
     assert(mmio32(dma4 + 0x064u) == 0x55667788u);
     assert(mmio32(dma4 + 0x06cu) == 0x00000007u);
     assert(mmio32(dma4 + 0x074u) == 0xaaaa1111u);
     assert(mmio32(dma4 + 0x078u) == 0xbbbb2222u);
-    assert(mmio32(dma4 + 0x134u) == 0x00000003u);
+    assert(mmio32(dma4 + 0x108u) == ((1080u << 16) | 1920u));
+    assert(mmio32(dma4 + 0x118u) == ((1080u << 16) | 1920u));
+    assert(mmio32(dma4 + 0x128u) == ((1080u << 16) | 1920u));
+    assert(mmio32(dma4 + 0x134u) == 0u);
     assert(mmio32(dma4 + 0x330u) == 0x00000001u);
+
+    /* CRITICAL regression test: solidBlack=true or iova=0 MUST NEVER write 0u into SRC0_ADDR
+     * (IOVA 0x0 is unmapped in shared DPU SMMU and poisons internal VIG0..3 reads!) */
+    assert(DpScanout::flip(0u, 1920u * 4u, 1920u, 1080u, true));
+    assert(mmio32(dma4 + 0x014u) == 0x18000000u);
+    assert((mmio32(dma4 + 0x038u) & (1u << 22)) != 0u);
+    assert(DpScanout::start(m1080, 0x19c00000u, 1920u * 4u, true));
+    assert(mmio32(dma4 + 0x014u) == 0x19c00000u);
+    assert((mmio32(dma4 + 0x038u) & (1u << 22)) != 0u);
 
     const uint64_t ctl4 = 0x0ae01000ULL + 0x19000u;
     assert(mmio32(ctl4 + 0x0fcu) == (1u << 4));
@@ -533,7 +547,7 @@ static void testEdidStreamAndHotplug() {
     assert(DpCtrl::gDp.productId == 0x2776u);
     assert(DpCtrl::gDp.widthCm == 60u && DpCtrl::gDp.heightCm == 34u);
 
-    /* 2-lane HBR2 (maxPclk ~342 MHz): 4K60 filtered out, 2560x1440@60 preferred */
+    /* 2-lane HBR2 native DP (maxPclk ~342 MHz): 4K60 filtered out, 2560x1440@60 preferred */
     DpCtrl::gDp.trainedRateMbps = 5400u;
     DpCtrl::gDp.trainedLanes = 2u;
     DpCtrl::gDp.dpcd[1] = 0x14u;
@@ -541,9 +555,31 @@ static void testEdidStreamAndHotplug() {
     DpCtrl::gDp.muxCtrl = 3u;
     DpCtrl::gDp.pinAssignment = 4u;
     DpCtrl::gDp.stage = 4;
+    DpCtrl::gDp.isBranchConverter = false;
+    DpCtrl::gDp.sinkMaxTmdsKhz = 0u;
     DpCtrl::collectModesForLink(2u, 5400u);
     assert(DpCtrl::gDp.modeCount >= 2u);
     assert(DpCtrl::gDp.activeMode.h_active == 2560u && DpCtrl::gDp.activeMode.v_active == 1440u);
+
+    /* 2-lane active DP->HDMI dock branch converter: 1920x1080@60 CEA VIC 16 preferred on first plug,
+     * while 2560x1440@60 remains available in the mode list (unless sinkMaxTmdsKhz caps below 241.5 MHz) */
+    DpCtrl::gDp.isBranchConverter = true;
+    DpCtrl::gDp.sinkMaxTmdsKhz = 300000u;
+    DpCtrl::collectModesForLink(2u, 5400u);
+    assert(DpCtrl::gDp.activeMode.h_active == 1920u && DpCtrl::gDp.activeMode.v_active == 1080u);
+    bool has1440 = false;
+    for (unsigned i = 0; i < DpCtrl::gDp.modeCount; ++i) {
+        if (DpCtrl::gDp.modes[i].h_active == 2560u && DpCtrl::gDp.modes[i].v_active == 1440u) has1440 = true;
+    }
+    assert(has1440);
+    /* HDMI 1.4 165 MHz TMDS cap filters out 1440p60 cleanly */
+    DpCtrl::gDp.sinkMaxTmdsKhz = 165000u;
+    DpCtrl::collectModesForLink(2u, 5400u);
+    for (unsigned i = 0; i < DpCtrl::gDp.modeCount; ++i) {
+        assert(DpCtrl::gDp.modes[i].pixel_clock_khz <= 165000u);
+    }
+    DpCtrl::gDp.isBranchConverter = false;
+    DpCtrl::gDp.sinkMaxTmdsKhz = 0u;
 
     /* 4-lane HBR2 (maxPclk ~685 MHz): 3840x2160@60 passes and is preferred! */
     DpCtrl::gDp.trainedLanes = 4u;
@@ -562,6 +598,9 @@ static void testEdidStreamAndHotplug() {
     assert(mmio32(0x0af54000ULL + 0x1000u + 0x010u) == 0x2333u); /* MVID = round(148500*32768/540000) */
     assert(mmio32(0x0af54000ULL + 0x1000u + 0x018u) == 0x8000u); /* NVID */
     assert(mmio32(0x0af54000ULL + 0x1000u + 0x04cu) == 63u);     /* DP_TU = 64 - 1 */
+    assert(mmio32(0x0af54000ULL + 0x1000u + 0x054u) == 0x2000u); /* HBR2_COMPLIANCE_SCRAMBLER_RESET */
+    assert(mmio32(0x0af54000ULL + 0x1000u + 0x180u) == 0u);      /* COMP_MODE_CTRL = 0 */
+    assert(mmio32(0x088e8000ULL + 0x2a00u + 0x0c0u) == 0x01u);   /* DP_PHY_MISR_CTRL 0x3 -> 0x1 */
     assert((mmio32(0x0af54000ULL + 0x1000u + 0x034u) & 1u) == 1u);
     assert((mmio32(0x0af54000ULL + 0x2000u + 0x014u) & (1u << 4)) != 0u); /* DATABUS_WIDEN */
     assert((mmio32(0x0af54000ULL + 0x2000u + 0x010u) & 0x100u) != 0u);    /* P0 stream enable */
@@ -728,8 +767,14 @@ static void testGopSupportStartAndExtAbiInvariants() {
     const std::string slot470Body = extDisp.substr(posSlot470, posApply - posSlot470);
     assert(slot470Body.find("clearAllValidatedLocked") == std::string::npos);
     assert(slot470Body.find("finishInflightSwapLocked") == std::string::npos);
-    /* 16-slot SMMU expansion active in patch 0017 */
+    /* 16-slot SMMU expansion + HUPCF (1<<8) + 64-page tail guard active in patch 0017 */
     assert(dpuPatch.find("kDpuSlots = 16") != std::string::npos);
+    assert(dpuPatch.find("(1U << 8)") != std::string::npos);
+    assert(dpuPatch.find("guardPte") != std::string::npos);
+    /* NEVER call memory->map(..., kIOMapCopybackCache) on kernel IOSurface descriptors (+0x20 bug) */
+    assert(extDisp.find("kIOMapCopybackCache") == std::string::npos);
+    assert(extDisp.find("kIOMapInhibitCache") == std::string::npos);
+    assert(extDisp.find("readDescriptorWordPhys") != std::string::npos);
 
     /* 4. Verify 64 KiB persistent crash ring round-trip, wrap-around, and milestone tracking */
     std::vector<uint8_t> ringMem(TB710FU_CRASH_RING_BYTES, 0);

@@ -64,8 +64,10 @@ constexpr uint32_t kRegLaneMapping    = 0x38u;
 constexpr uint32_t kRegMainlinkReady  = 0x40u;
 constexpr uint32_t kRegMainlinkLevels = 0x44u;
 constexpr uint32_t kRegTu             = 0x4cu;
+constexpr uint32_t kRegHbr2ScramReset = 0x54u; /* HBR2_COMPLIANCE_SCRAMBLER_RESET (0x2000 = 8192) */
 constexpr uint32_t kRegMisrCtrl       = 0xd0u;
 constexpr uint32_t kRegSrcCrcCtrl     = 0x15cu;
+constexpr uint32_t kRegCompModeCtrl   = 0x180u;
 
 /* P0 stream registers (relative to kP0) */
 constexpr uint32_t kRegBistEnable      = 0x00u;
@@ -155,6 +157,9 @@ struct State {
     uint8_t preLvl;
     bool enhancedFraming;
     bool tps3Capable;
+    bool isBranchConverter;
+    uint32_t sinkMaxTmdsKhz;
+    uint8_t sinkSync205;
 
     /* External display hotplug callback */
     Tb710fuDpHotplugCb hotplugCb;
@@ -364,6 +369,7 @@ static bool modeFitsBudget(const Tb710fuDpTiming &m, uint32_t lanes, uint32_t ra
     if (!m.h_active || !m.v_active || !m.pixel_clock_khz || !lanes || !rateMbps) return false;
     const uint64_t stride = ((uint64_t)m.h_active * 4ull + 63ull) & ~63ull;
     if (stride * (uint64_t)m.v_active > kMaxFrameBytes) return false;
+    if (gDp.sinkMaxTmdsKhz != 0u && m.pixel_clock_khz > gDp.sinkMaxTmdsKhz) return false;
     /* Effective 8b/10b link bandwidth in kbps = lanes * rateMbps * 800; keep 95% margin */
     const uint64_t reqKbps = (uint64_t)m.pixel_clock_khz * 24ull;
     const uint64_t maxKbps = (uint64_t)lanes * (uint64_t)rateMbps * 800ull * 95ull / 100ull;
@@ -372,7 +378,9 @@ static bool modeFitsBudget(const Tb710fuDpTiming &m, uint32_t lanes, uint32_t ra
 
 static uint32_t maxPclkForLinkKhz(uint32_t lanes, uint32_t rateMbps) {
     if (!lanes || !rateMbps) return 0u;
-    return (uint32_t)(((uint64_t)lanes * (uint64_t)rateMbps * 800ull * 95ull) / (100ull * 24ull));
+    uint32_t maxP = (uint32_t)(((uint64_t)lanes * (uint64_t)rateMbps * 800ull * 95ull) / (100ull * 24ull));
+    if (gDp.sinkMaxTmdsKhz != 0u && gDp.sinkMaxTmdsKhz < maxP) maxP = gDp.sinkMaxTmdsKhz;
+    return maxP;
 }
 
 static Tb710fuDpTiming makeCeaMode(uint32_t vic) {
@@ -505,7 +513,25 @@ static void collectModesForLink(uint32_t lanes, uint32_t rateMbps) {
         gDp.modeCount = 1u;
     }
 
-    /* Guarantee exactly one preferred mode (prefer EDID slot 0 if it fits, else best >= 60Hz mode) */
+    /* Guarantee exactly one preferred mode:
+     *   - On 2-lane active DP->HDMI dock converters (branch port), default preferred to standard
+     *     CEA-861 1920x1080@60 (VIC 16, 148.5 MHz) for 100% first-plug HDMI bridge sync; higher
+     *     resolutions (2560x1440@60 / 4K30) remain selectable in macOS System Settings -> Displays.
+     *   - On native DP / 4-lane C2DP, prefer EDID slot 0 native timing (or highest >= 60Hz mode). */
+    if (gDp.isBranchConverter && lanes <= 2u && gDp.forceMode == 0) {
+        int idx1080 = -1;
+        for (unsigned i = 0; i < gDp.modeCount; ++i) {
+            if (gDp.modes[i].h_active == 1920u && gDp.modes[i].v_active == 1080u &&
+                gDp.modes[i].refresh_hz >= 59u && gDp.modes[i].refresh_hz <= 61u) {
+                idx1080 = (int)i;
+                break;
+            }
+        }
+        if (idx1080 >= 0) {
+            for (unsigned i = 0; i < gDp.modeCount; ++i) gDp.modes[i].preferred = 0u;
+            gDp.modes[idx1080].preferred = 1u;
+        }
+    }
     bool hasPref = false;
     for (unsigned i = 0; i < gDp.modeCount; ++i) {
         if (gDp.modes[i].preferred) { hasPref = true; break; }
@@ -604,6 +630,8 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
     uint32_t cfg = (2u << 13) | ((lanes - 1u) << 4) | (1u << 8) | 0x04u | 0x02u | 0x01u;
     if (enhanced) cfg |= 0x40u;
     wr(kLink + kRegConfigCtrl, cfg);
+    wr(kLink + kRegHbr2ScramReset, 0x2000u);
+    wr(kLink + kRegCompModeCtrl, 0u);
 
     const uint8_t d0 = 0x01u;
     (void)auxDpcdWrite(0x00600u, &d0, 1u);
@@ -855,6 +883,9 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
     uint32_t ml = rd(kLink + kRegMainlinkCtrl);
     ml &= ~(3u << 23);
     wr(kLink + kRegMainlinkCtrl, ml | 1u | (1u << 25));
+    wr(kLink + kRegHbr2ScramReset, 0x2000u);
+    wr(kLink + kRegCompModeCtrl, 0u);
+    DpPhy::pulseStreamMisr();
     wr(kLink + kRegMisrCtrl, 0x501u);
     wr(kLink + kRegSrcCrcCtrl, 0x101u);
 
@@ -869,6 +900,8 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
             IODelay(100);
         }
         gDp.lastMlReady = rd(kLink + kRegMainlinkReady);
+        uint8_t s205 = 0u;
+        if (auxDpcdRead(0x00205u, &s205, 1u) >= 0) gDp.sinkSync205 = s205;
         gDp.stage = 5;
     }
     return true;
@@ -1032,6 +1065,28 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
         return {};
     }
     gDp.stage = 2;
+    gDp.isBranchConverter = false;
+    gDp.sinkMaxTmdsKhz = 0u;
+    gDp.sinkSync205 = 0u;
+    if (gDp.dpcd[5] & 0x01u) { /* DWN_STRM_PORT_PRESENT */
+        const uint8_t portType = (gDp.dpcd[5] >> 1) & 0x03u; /* 2 = HDMI / DVI */
+        if (portType == 2u) gDp.isBranchConverter = true;
+        if (gDp.dpcd[5] & 0x10u) { /* detailed 4-byte downstream port capability @ 0x00080 */
+            uint8_t dcap[4] = {};
+            if (auxDpcdRead(0x00080u, dcap, 4u) >= 0) {
+                const uint8_t dt = dcap[0] & 0x07u; /* 3=HDMI, 1=DVI, 4=Other */
+                if (dt == 3u || dt == 1u) {
+                    gDp.isBranchConverter = true;
+                    if (dcap[1] > 0u) gDp.sinkMaxTmdsKhz = (uint32_t)dcap[1] * 2500u;
+                }
+            }
+        } else {
+            uint8_t sc = 0u;
+            if (auxDpcdRead(0x00080u, &sc, 1u) >= 0 && (sc & 0x07u) == 3u) {
+                gDp.isBranchConverter = true;
+            }
+        }
+    }
     dpCrashMark("dp:edid");
 
     /* Read complete EDID (Block 0 + up to 3 extension blocks = 512 bytes) */
@@ -1183,10 +1238,10 @@ static void dpWorker(void *, wait_result_t) {
 }
 
 static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[1152];
+    char buf[1280];
     uint32_t phyPd = 0u, phyOv = 0u, phyMd = 0u, phyTc = 0u, auxCbcr = 0u, linkDiv = 0u, clkAct = 0u;
     uint32_t dhw[6] = {};
-    uint32_t ext[16] = {};
+    uint32_t ext[20] = {};
     tb710fu_ext_display_stats(ext);
     IOLockLock(gDp.lock);
     DpPhy::readAuxDbg(&phyPd, &phyOv, &phyMd, &phyTc, &auxCbcr, &linkDiv);
@@ -1196,11 +1251,11 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              "stage=%d err=%d hw=0x%08x alt=(cnt=%u port=%u orient=%u mux=%u svid=0x%04x pin=%u hpd=%u irq=%u) "
              "wcd=(rc=%d err=%x aux=%d usb=%d regs=%02x/%02x/%02x/%02x) "
              "phy=(aux=%d pll=%d dp4=%d) auxdbg=(rc=%d int=%x st=%x py=%x pd=%x ov=%x md=%x tc=%x ac=%x ld=%x ca=%x rev=%d af=%d) "
-             "dpcd=(%02x,%02x,%02x) tr=(r=%u st=%02x.%02x.%02x.%02x.%02x.%02x ml=%x i2=%x) "
+             "dpcd=(%02x,%02x,%02x br=%d/%uk s205=%02x) tr=(r=%u st=%02x.%02x.%02x.%02x.%02x.%02x ml=%x i2=%x) "
              "edid=(len=%u mfg=%s name=%s modes=%u act=%ux%u@%u pclk=%ukHz) "
              "link=(%ux%uMbps sw=%u pre=%u) bist=%d "
              "dpu=(active=%d dual=%d frames=%u flips=%u errs=%u pctl=%x g=%x fl=%x fp=%x ln=%u a=%x op=%x) "
-             "ext=(conn=%u %ux%u@%u tid=%u ok=%u rej=%u/%u flip=%u ret=%u vs=%u hp=%u irq=%u px=%u/%u:%08x/%08x)",
+             "ext=(conn=%u %ux%u@%u tid=%u ok=%u rej=%u/%u flip=%u ret=%u vs=%u hp=%u irq=%u p=%u/%u/%u/%u px=%u/%u:%08x/%08x)",
              gDp.stage, gDp.lastErr, gDp.hwVersion,
              gDp.altNotifyCount, gDp.port, gDp.orientation, gDp.muxCtrl, gDp.svid,
              gDp.pinAssignment, gDp.hpdState, gDp.hpdIrq,
@@ -1212,6 +1267,7 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              phyPd, phyOv, phyMd, phyTc, auxCbcr, linkDiv, clkAct,
              gDp.effectiveRev ? 1 : 0, gDp.autoFlipped ? 1 : 0,
              gDp.dpcd[0], gDp.dpcd[1], gDp.dpcd[2],
+             gDp.isBranchConverter ? 1 : 0, gDp.sinkMaxTmdsKhz, gDp.sinkSync205,
              gDp.lastLinkRateTry, gDp.lastTrainSt[0], gDp.lastTrainSt[1], gDp.lastTrainSt[2],
              gDp.lastTrainSt[3], gDp.lastTrainSt[4], gDp.lastTrainSt[5], gDp.lastMlReady, gDp.lastIntr2,
              gDp.edidLen, gDp.mfg[0] ? gDp.mfg : "none", gDp.monitorName[0] ? gDp.monitorName : "none",
@@ -1225,6 +1281,7 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              dhw[0], dhw[1], dhw[3], dhw[4], dhw[5],
              ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
              ext[8], ext[9], ext[10], ext[11], tb710fu_ext_vblank_count(),
+             ext[18], ext[16], ext[17], ext[19],
              ext[12], ext[13], ext[14], ext[15]);
     IOLockUnlock(gDp.lock);
     return sysctl_handle_string(oid, buf, sizeof(buf), req);
@@ -1598,8 +1655,13 @@ bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
         return false;
     }
 
-    /* Wait briefly for INTF_0 to begin streaming pixels into DP P0, then cleanly pulse 0 -> 0x80 */
-    IODelay(2000);
+    /* Wait for at least 1 DPU INTF_0 active video frame to prime DP P0 FIFO, then cleanly pulse 0 -> 0x80 */
+    const uint32_t fc0 = DpScanout::frameCount();
+    for (unsigned w = 0; w < 40u; ++w) {
+        if (DpScanout::frameCount() != fc0) break;
+        IODelay(500);
+    }
+    IODelay(1000);
     DpCtrl::ackIntr2VideoBits();
     DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 0x00u);
     IODelay(200);
@@ -1610,10 +1672,17 @@ bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
         IODelay(100);
     }
     DpCtrl::gDp.lastMlReady = DpCtrl::rd(DpCtrl::kLink + DpCtrl::kRegMainlinkReady);
+    IODelay(4000);
+    uint8_t s205 = 0u;
+    if (DpCtrl::auxDpcdRead(0x00205u, &s205, 1u) >= 0) DpCtrl::gDp.sinkSync205 = s205;
     DpCtrl::gDp.activeMode = *mode;
     DpCtrl::gDp.activeModeValid = true;
     DpCtrl::gDp.dpuRestarting = false;
     DpCtrl::gDp.stage = 5;
+    printf("TB710FU DP: SEND_VIDEO %ux%u@%uHz ml=0x%x i2=0x%x s205=0x%02x br=%d\n",
+           mode->h_active, mode->v_active, mode->refresh_hz,
+           DpCtrl::gDp.lastMlReady, DpCtrl::gDp.lastIntr2, DpCtrl::gDp.sinkSync205,
+           DpCtrl::gDp.isBranchConverter ? 1 : 0);
     IOLockUnlock(DpCtrl::gDp.lock);
     return true;
 }
