@@ -12,6 +12,12 @@ static struct tb710fu_cdc_log_ring gKernelLog = {
     .storage = gKernelLogBytes,
     .capacity = sizeof(gKernelLogBytes),
 };
+static void (*volatile gLogMirror)(const uint8_t *bytes, size_t length) = NULL;
+
+void tb710fu_cdc_log_tap_set_mirror(void (*mirror)(const uint8_t *bytes, size_t length))
+{
+    __atomic_store_n(&gLogMirror, mirror, __ATOMIC_RELEASE);
+}
 
 void tb710fu_cdc_log_tap_putc(char byte)
 {
@@ -20,11 +26,19 @@ void tb710fu_cdc_log_tap_putc(char byte)
         return;
     }
     (void)tb710fu_cdc_log_ring_append_overwrite(&gKernelLog, &value, sizeof(value));
+    void (*mirror)(const uint8_t *, size_t) = __atomic_load_n(&gLogMirror, __ATOMIC_ACQUIRE);
+    if (mirror) {
+        mirror(&value, sizeof(value));
+    }
 }
 
 void tb710fu_cdc_log_tap_append(const char *bytes, size_t length)
 {
     (void)tb710fu_cdc_log_ring_append_overwrite(&gKernelLog, (const uint8_t *)bytes, length);
+    void (*mirror)(const uint8_t *, size_t) = __atomic_load_n(&gLogMirror, __ATOMIC_ACQUIRE);
+    if (mirror && bytes && length) {
+        mirror((const uint8_t *)bytes, length);
+    }
 }
 
 size_t tb710fu_cdc_log_tap_copy(uint8_t *out, size_t capacity)

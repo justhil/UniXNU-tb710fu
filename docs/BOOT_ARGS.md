@@ -155,6 +155,10 @@ RAM-only profiles must retain their own storage policy.
 | `tb710fu-cpufreq-min` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Manual CPUFreq minimum floor override in MHz for experiments. |
 | `tb710fu-cpufreq-peer` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Peer-cluster CPUFreq coupling override for experiments. |
 | `tb710fu-cpufreq-turbo` | `u32` | `1` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Allow A720 turbo OPP rows on EPSS domains d1 and d3 (0 disables them). |
+| `tb710fu-crash-reboot` | `u32` | `1` | L1 | no | `Tb710fuUsbCdc` | Automatically warm-reset on panic when no CDC host is connected (>25 s post-boot) so the 64 KiB ramoops crash ring is immediately readable via `kern.tb710fu_last_crash`. |
+| `tb710fu-dp` | `u32` | `1` | L1.5 | no | `GopDisplayStart.cpp,Tb710fuOtg` | Master gate for native external DisplayPort / HDMI Alt-Mode output (0 disables external framebuffer and DP worker). |
+| `tb710fu-dp-always-reg` | `u32` | `0` | L1.5 | yes | `Tb710fuExternalDisplay.cpp` | Bypass deferred registration and register `/arm-io/dispext0` immediately at boot even without an external display attached. |
+| `tb710fu-dp-disable` | `u32` | `0` | L1.5 | yes | `GopDisplayStart.cpp,Tb710fuOtg` | Legacy override to disable external DisplayPort / HDMI output when set to 1. |
 | `tb710fu-gop` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Start TB710FU IOMobileFramebuffer GOP display adapter. |
 | `tb710fu-gop-dpi` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Override reported panel DPI for GOP display. |
 | `tb710fu-gop-frame` | `u32` | `0` | L1 | yes | `GopDisplaySupport.cpp` | Diagnostic GOP frame-level trace/override flag (disabled in release). |
@@ -177,3 +181,4 @@ RAM-only profiles must retain their own storage policy.
 | `tb710fu-touch-pointer` | `u32` | `0` | L1 | no | `Tb710fuInput` | Touch pointer mode override. |
 | `tb710fu-ucsi` | `u32` | `1` | L1.5 | no | `Tb710fuPower` | Enable Qualcomm PMIC GLINK UCSI Type-C connector state machine. |
 | `tb710fu-watchdog` | `u32` | `0` | L1.5 | yes | `Tb710fuWatchdog.cpp` | Diagnostic watchdog override flag (disabled in release). |
+| `tb710fu-xhci-ring0` | `u32` | `1` | L1.5 | no | `Tb710fuOtg` | Route xHCI transfer TRBs and Slot Contexts to Interrupter 0 (hardware GIC SPI 165) to eliminate 2.048 s MFINDEX mouse stutter. |

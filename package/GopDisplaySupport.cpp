@@ -29,6 +29,7 @@
 #include <vm/memory_types.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
+extern "C" uint64_t mach_continuous_time(void);
 extern "C" vm_offset_t phystokv(uint64_t pa);
 extern "C" boolean_t pmap_valid_address(uint64_t physical);
 extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
@@ -444,12 +445,18 @@ Fn legacyFamilyFunction(uintptr_t fixtureAddress)
 constexpr uintptr_t kIoSurfaceRootMetaClassFixture = 0xfffffe000cc75990ull;
 constexpr uintptr_t kIoSurfaceMetaClassFixture = 0xfffffe000cc75818ull;
 constexpr uintptr_t kIoSurfaceRootLookupFixture = 0xfffffe000aef3e80ull;
+constexpr uintptr_t kIoSurfaceCreateFixture = 0xfffffe000aef4218ull;
+constexpr uintptr_t kIoSurfaceAllocateFixture = 0xfffffe000aede790ull;
 
 bool gIoSurfaceLookupProbed;
 bool gIoSurfaceLookupReady;
 IOService *gIoSurfaceRootService;
 using IoSurfaceRootLookupFn = OSObject *(*)(IOService *, uint32_t, void *);
+using IoSurfaceCreateFn = OSObject *(*)(OSObject *, void *, OSDictionary *);
+using IoSurfaceAllocateFn = IOReturn (*)(OSObject *);
 IoSurfaceRootLookupFn gIoSurfaceRootLookupFn;
+IoSurfaceCreateFn gIoSurfaceCreateFn;
+IoSurfaceAllocateFn gIoSurfaceAllocateFn;
 bool gIoSurfaceLookupHitLogged;
 
 bool ioSurfaceLookupPrepare(void)
@@ -497,15 +504,79 @@ bool ioSurfaceLookupPrepare(void)
     gIoSurfaceRootLookupFn = reinterpret_cast<IoSurfaceRootLookupFn>(
         ptrauth_sign_unauthenticated(reinterpret_cast<void *>(lookupAddr),
                                      ptrauth_key_function_pointer, 0));
+    const uintptr_t createAddr = kIoSurfaceCreateFixture + rootSlide;
+    const uintptr_t allocAddr = kIoSurfaceAllocateFixture + rootSlide;
+    if (ioavTextLooksLive(createAddr) && ioavTextLooksLive(allocAddr)) {
+        gIoSurfaceCreateFn = reinterpret_cast<IoSurfaceCreateFn>(
+            ptrauth_sign_unauthenticated(reinterpret_cast<void *>(createAddr),
+                                         ptrauth_key_function_pointer, 0));
+        gIoSurfaceAllocateFn = reinterpret_cast<IoSurfaceAllocateFn>(
+            ptrauth_sign_unauthenticated(reinterpret_cast<void *>(allocAddr),
+                                         ptrauth_key_function_pointer, 0));
+    }
     gIoSurfaceLookupReady = true;
     gIoSurfaceLookupProbed = true;
-    printf("TB710FU GopDisplay: IOSurfaceRoot lookup live (root=%p slide=%llx)\n",
-           (void *)gIoSurfaceRootService, (unsigned long long)rootSlide);
+    printf("TB710FU GopDisplay: IOSurfaceRoot lookup live (root=%p slide=%llx factory=%d)\n",
+           (void *)gIoSurfaceRootService, (unsigned long long)rootSlide,
+           (gIoSurfaceCreateFn && gIoSurfaceAllocateFn) ? 1 : 0);
     return true;
 }
 }  // namespace
 
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surface);
+extern "C" uint64_t native_legacy_surface_width(OSObject *surface);
+extern "C" uint64_t native_legacy_surface_height(OSObject *surface);
+extern "C" uint64_t native_legacy_surface_stride(OSObject *surface);
+extern "C" uint32_t native_legacy_surface_format(OSObject *surface);
+extern "C" uint32_t native_legacy_surface_planes(OSObject *surface);
+
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *root, uint32_t width, uint32_t height)
+{
+    if (!root || !width || !height || width > 16384u || height > 16384u) {
+        return nullptr;
+    }
+    if (!ioSurfaceLookupPrepare() || !gIoSurfaceCreateFn || !gIoSurfaceAllocateFn) {
+        printf("TB710FU GopDisplay: default surface factory unavailable\n");
+        return nullptr;
+    }
+    const uint64_t stride = (uint64_t(width) * 4ull + 127ull) & ~uint64_t(127);
+    const uint64_t bytes = (stride * uint64_t(height) + 16383ull) & ~uint64_t(16383);
+    OSDictionary *properties = OSDictionary::withCapacity(6);
+    if (!properties) return nullptr;
+    const char *keys[6] = {
+        "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow",
+        "IOSurfaceBytesPerElement", "IOSurfacePixelFormat", "IOSurfaceAllocSize"
+    };
+    const uint64_t values[6] = { width, height, stride, 4u, 0x42475241u, bytes };
+    bool valid = true;
+    for (unsigned i = 0; i < 6u && valid; ++i) {
+        OSNumber *number = OSNumber::withNumber(values[i], 64);
+        valid = number && properties->setObject(keys[i], number);
+        if (number) number->release();
+    }
+    OSObject *surface = valid ? gIoSurfaceCreateFn(root, nullptr, properties) : nullptr;
+    properties->release();
+    if (!surface) {
+        printf("TB710FU GopDisplay: default surface create failed %ux%u\n", width, height);
+        return nullptr;
+    }
+    const IOReturn status = gIoSurfaceAllocateFn(surface);
+    IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
+    valid = (status == kIOReturnSuccess) && memory && memory->getLength() >= bytes &&
+            native_legacy_surface_width(surface) == width &&
+            native_legacy_surface_height(surface) == height &&
+            native_legacy_surface_stride(surface) == stride &&
+            native_legacy_surface_format(surface) == 0x42475241u &&
+            native_legacy_surface_planes(surface) == 0u;
+    printf("TB710FU GopDisplay: default surface %p status=0x%x valid=%d %ux%u stride=%llu bytes=%llu\n",
+           surface, status, valid ? 1 : 0, width, height,
+           (unsigned long long)stride, (unsigned long long)bytes);
+    if (!valid) {
+        surface->release();
+        return nullptr;
+    }
+    return surface;
+}
 
 extern "C" IOMemoryDescriptor *tb710fu_lookup_iosurface_descriptor(uint32_t surface_id, void *task)
 {
@@ -1596,12 +1667,15 @@ extern "C" void tb710fu_gop_blank_now(void)
 
 namespace {
 constexpr uint64_t kBlankLockScreenSuppressNs = 12000000000ULL;
+constexpr uint32_t kBlankOffDebounceMs = 400u;
+constexpr uint32_t kExtHotplugBlankGuardMs = 4000u;
 int gBlankPowerMode = -1;
 int gBlankDesired = 1;
 uint32_t gBlankOwnsOff = 0;
 uint32_t gBlankOffGen = 0;
 uint32_t gBlankSuppressedLogged = 0;
 uint64_t gBlankSleepTicks = 0;
+volatile uint64_t gExtHotplugGuardUntil = 0;
 thread_call_t gBlankBacklightCall = nullptr;
 
 bool blankWakeSuppressElapsed()
@@ -1660,6 +1734,17 @@ void applyBlankBacklight(thread_call_param_t, thread_call_param_t)
 }
 } // namespace
 
+extern "C" void tb710fu_gop_note_ext_hotplug(void)
+{
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kExtHotplugBlankGuardMs, kMillisecondScale, &deadline);
+    __atomic_store_n(&gExtHotplugGuardUntil, deadline, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBlankDesired, 1, __ATOMIC_RELEASE);
+    if (gBlankBacklightCall) {
+        (void)thread_call_cancel(gBlankBacklightCall);
+    }
+}
+
 extern "C" void native_legacy_blank_power(bool off)
 {
     if (gBlankPowerMode < 0) {
@@ -1672,14 +1757,32 @@ extern "C" void native_legacy_blank_power(bool off)
         }
     }
     if (gBlankPowerMode < 1 || !gBlankBacklightCall) return;
-    // A frame can arrive before the OFF call runs, or during its I2C
-    // transfer. Publish both edges even before the worker owns the blank.
-    // THREAD_CALL_OPTIONS_ONCE re-runs a busy call after the current pass.
+    /* Ignore transient blank-sleep swaps during external display hotplug/reconfig
+     * (4 s window) and debounce normal OFF by 400 ms so WindowServer multi-display
+     * reconfiguration never traps the internal backlight OFF for 12 seconds. */
+    if (off) {
+        const uint64_t guardUntil = __atomic_load_n(&gExtHotplugGuardUntil, __ATOMIC_ACQUIRE);
+        if (guardUntil != 0 && mach_absolute_time() < guardUntil) {
+            printf("TB710FU GopDisplay: ignoring blank sleep during external display reconfig\n");
+            return;
+        }
+    }
     const int desired = off ? 0 : 1;
     const bool changed = (__atomic_exchange_n(&gBlankDesired, desired, __ATOMIC_ACQ_REL) != desired);
-    if (changed || (!off && __atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE) &&
-                    blankWakeSuppressElapsed())) {
-        thread_call_enter(gBlankBacklightCall);
+    if (off) {
+        if (changed) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(kBlankOffDebounceMs, kMillisecondScale, &deadline);
+            thread_call_enter_delayed(gBlankBacklightCall, deadline);
+        }
+    } else {
+        if (changed) {
+            (void)thread_call_cancel(gBlankBacklightCall);
+        }
+        if (__atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE) &&
+            (changed || blankWakeSuppressElapsed())) {
+            thread_call_enter(gBlankBacklightCall);
+        }
     }
 }
 
@@ -2035,8 +2138,49 @@ static unsigned measureScanoutHz()
 }
 
 static uint32_t gScanoutNominalHz;
+static volatile uint32_t gPanelSwitchInFlight;
+static volatile uint32_t gFlipInFlight;
 static bool gPanelBoot144Tried = false;
 extern "C" int tb710fu_panel_switch_hz(unsigned targetHz);
+
+extern "C" bool tb710fu_panel_switch_busy(void)
+{
+    return __atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_SEQ_CST) != 0u;
+}
+
+extern "C" bool tb710fu_panel_flip_enter(void)
+{
+    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_SEQ_CST) != 0u) return false;
+    __atomic_fetch_add(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_SEQ_CST) != 0u) {
+        __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    return true;
+}
+
+extern "C" void tb710fu_panel_flip_leave(void)
+{
+    __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
+}
+
+typedef void (*Tb710fuDpFlipFn)(uint32_t iova, uint32_t stride, uint32_t fw, uint32_t fh,
+                                bool ubwc, uint32_t uPixOff, uint32_t uPixPitch,
+                                uint32_t uFlagPitch, uint32_t uCtrl);
+static Tb710fuDpFlipFn gDpMirrorCb;
+
+extern "C" void tb710fu_dpu_set_dp_mirror(Tb710fuDpFlipFn fn)
+{
+    __atomic_store_n(&gDpMirrorCb, fn, __ATOMIC_RELEASE);
+}
+
+extern "C" void tb710fu_dpu_note_live_frame(uint32_t iova, uint32_t stride, uint32_t fw, uint32_t fh,
+                                            bool ubwc, uint32_t uPixOff, uint32_t uPixPitch,
+                                            uint32_t uFlagPitch, uint32_t uCtrl)
+{
+    const Tb710fuDpFlipFn fn = __atomic_load_n(&gDpMirrorCb, __ATOMIC_ACQUIRE);
+    if (fn) fn(iova, stride, fw, fh, ubwc, uPixOff, uPixPitch, uFlagPitch, uCtrl);
+}
 
 extern "C" unsigned native_legacy_scanout_hz(void)
 {
@@ -2447,43 +2591,79 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
         return 0;
     }
 
+    if (curVtotal != 2260u || (curHtotal != 491u && curHtotal != 589u)) {
+        printf("TB710FU GopDisplay: switch_hz refused unexpected timing htotal=%u vtotal=%u\n",
+               curHtotal, curVtotal);
+        return -8;
+    }
+
     volatile uint8_t *prepared = nullptr;
     uint32_t preparedPa = 0;
     if (allowFallback && dsiCmdBuffer(&prepared, &preparedPa) != 1u) return -7;
+
+    /* Serialize against direct-scanout flip() so CTL_0 (0x15018) and INTF timing
+     * flush never collide mid-frame across 144 <-> 120/60 Hz switches. */
+    __atomic_store_n(&gPanelSwitchInFlight, 1u, __ATOMIC_SEQ_CST);
+    bool flipQuiesced = false;
+    for (unsigned i = 0; i < 1000u; ++i) {
+        if (__atomic_load_n(&gFlipInFlight, __ATOMIC_SEQ_CST) == 0u &&
+            !(scanoutWord(ctl, kCtlFlushStatus) & 0x3u)) {
+            flipQuiesced = true;
+            break;
+        }
+        IODelay(20);
+    }
+    if (!flipQuiesced) {
+        __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
+        printf("TB710FU GopDisplay: switch_hz aborted (flip/CTL busy target=%u flush=%08x)\n",
+               targetHz, scanoutWord(ctl, kCtlFlushStatus));
+        return -9;
+    }
+
     tb710fu_vblank_switch_quiet(true);
 
-    /* Same-frame atomic HFP-DFPS + NT36532 B2/B3 switch (zero-frame desync):
-     * 1) Wait for active video in Frame N, then stage double-buffered DSI + DPU
-     *    INTF HFP timing so the host latches the new htotal at Frame N+1 VSYNC.
-     * 2) Immediately (still in Frame N active video) schedule NT36532 B2/B3 DCS
-     *    in HS mode at Frame N+1 line 1 (VBP, before active scan) so both host
-     *    and panel TCON switch on Frame N+1 together without a 1-frame flash. */
-    auto waitActiveVideo = [ctl]() {
-        for (unsigned i = 0; i < 400u; ++i) {
-            const uint32_t line = scanoutWord(ctl, kIntfFrameCounter[0] + 4u) & 0xffffu;
-            if (line >= 300u && line < 1600u) break;
-            IODelay(25);
+    uint32_t activeLine = 0u;
+    bool inActiveVideo = false;
+    for (unsigned i = 0; i < 1600u; ++i) {
+        activeLine = scanoutWord(ctl, kIntfFrameCounter[0] + 4u) & 0xffffu;
+        if (activeLine >= 300u && activeLine < 1600u) {
+            inActiveVideo = true;
+            break;
         }
-    };
+        IODelay(25);
+    }
+    if (!inActiveVideo) {
+        tb710fu_vblank_switch_quiet(false);
+        __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
+        printf("TB710FU GopDisplay: switch_hz aborted (no active video line=%u target=%u)\n",
+               activeLine, targetHz);
+        return -10;
+    }
 
-    waitActiveVideo();
     const uint32_t frameBeforeFlush = scanoutWord(ctl, kIntfFrameCounter[0]);
     dsiApplyHfpDfps(dsi, ctl, curVtotal, targetHtotal);
     const unsigned dcsRc = dsiSendRefreshDcsPair(dsi, dsi + (0x2000u / 4u), hwTargetHz, false);
-    for (unsigned i = 0; i < 400u; ++i) {
-        if (scanoutWord(ctl, kIntfFrameCounter[0]) != frameBeforeFlush) break;
+    bool frameStepped = false;
+    for (unsigned i = 0; i < 500u; ++i) {
+        if (scanoutWord(ctl, kIntfFrameCounter[0]) != frameBeforeFlush) {
+            frameStepped = true;
+            break;
+        }
         IODelay(50);
     }
-    dsi[0x01e8u / 4u] = 0u; /* Clear DSI_TIMING_DB_MODE after latch */
+    const uint32_t frameAfterFlush = scanoutWord(ctl, kIntfFrameCounter[0]);
+    dsi[0x01e8u / 4u] = 0u; /* Clear DSI_TIMING_DB_MODE after latch or timeout */
     dsi[0x21e8u / 4u] = 0u;
     __asm__ volatile("dsb sy" ::: "memory");
     tb710fu_vblank_switch_quiet(false);
+    __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
 
     const unsigned measured = verifyPhysicalRate(hwTargetHz);
-    printf("TB710FU GopDisplay: switch_hz mode=%s target=%u hw=%u htotal=%u->%u dcs=%u measured=%u\n",
+    printf("TB710FU GopDisplay: switch_hz mode=%s target=%u hw=%u htotal=%u->%u line=%u frame=%u->%u stepped=%u dcs=%u measured=%u\n",
            allowFallback ? "hfp_dfps" : "hfp_fallback", targetHz, hwTargetHz,
-           curHtotal, targetHtotal, dcsRc, measured);
-    if (dcsRc == 1u && measured == hwTargetHz) {
+           curHtotal, targetHtotal, activeLine, frameBeforeFlush, frameAfterFlush,
+           frameStepped ? 1u : 0u, dcsRc, measured);
+    if (dcsRc == 1u && frameStepped && measured == hwTargetHz) {
         __atomic_store_n(&gScanoutNominalHz, targetHz, __ATOMIC_RELAXED);
         return 0;
     }
@@ -2531,6 +2711,8 @@ namespace {
 constexpr uint32_t kVblankIntid = 32u + 83u;
 /* Left interface vblank, bit 27 of the interrupt status/enable pair. */
 constexpr uint32_t kVblankBit = 1u << 27;
+/* External DisplayPort INTF_0 vblank, bit 25 of the same MDSS interrupt pair. */
+constexpr uint32_t kExtVblankBit = 1u << 25;
 /* The three interrupt words, relative to kScanoutCtlBase (0x0ae01000). caihong's 0x1010/0x1014/
  * 0x1018 are the same registers seen from 0x0ae00000. */
 constexpr uint32_t kVblankEnable = 0x10u;
@@ -2555,46 +2737,85 @@ volatile bool gVblankActive;
 volatile bool gVblankSwitchQuiet;
 volatile uint32_t *gVblankRegs;
 
+typedef void (*Tb710fuExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
+Tb710fuExtVblankCb gExtVblankCb;
+void *gExtVblankCtx;
+volatile bool gExtVblankActive;
+volatile uint32_t gExtVblankCount;
+volatile bool gVblankRegLock;
+
+static inline bool vblankLockIrq(void)
+{
+    const bool prev = ml_set_interrupts_enabled(false);
+    while (__atomic_test_and_set(&gVblankRegLock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+    return prev;
+}
+
+static inline void vblankUnlockIrq(bool prev)
+{
+    __atomic_clear(&gVblankRegLock, __ATOMIC_RELEASE);
+    ml_set_interrupts_enabled(prev);
+}
+
 void vblankIrq(void *)
 {
     volatile uint32_t *regs = gVblankRegs;
-    if (!regs || !gVblankActive) return;
+    if (!regs) return;
+    const bool intOn = gVblankActive;
+    const bool extOn = __atomic_load_n(&gExtVblankActive, __ATOMIC_ACQUIRE);
+    if (!intOn && !extOn) return;
     const uint32_t enabled = regs[kVblankEnable / 4u];
-    if (!(regs[kVblankStatus / 4u] & enabled & kVblankBit)) {
+    const uint32_t status = regs[kVblankStatus / 4u];
+    const uint32_t ourMask = (intOn ? kVblankBit : 0u) | (extOn ? kExtVblankBit : 0u);
+    const uint32_t fired = status & enabled & ourMask;
+    if (!fired) {
         if (__atomic_load_n(&gVblankSwitchQuiet, __ATOMIC_ACQUIRE)) return;
-        /* Not ours. Leave the status bit alone: acknowledging an interrupt this driver does not own
-         * would clear a peer's condition. Give up only once the line has been held by someone else
-         * for long enough that it cannot be a transient between our own vblanks. */
         const uint32_t foreign = gVblankForeign + 1u;
         gVblankForeign = foreign;
         if (foreign >= kForeignLimit) {
             gVblankFailed = 1;
             gVblankActive = false;
+            __atomic_store_n(&gExtVblankActive, false, __ATOMIC_RELEASE);
             armcpu_spi_mask(kVblankIntid, true);
         }
         return;
     }
     gVblankForeign = 0;
-    const uint32_t count = gVblankCount + 1u;
-    gVblankCount = count;
     const uint64_t edge = mach_absolute_time();
-    const uint64_t last = __atomic_exchange_n(&gPhysicalEdge, edge, __ATOMIC_RELAXED);
-    if (last) __atomic_store_n(&gPhysicalPeriod, edge - last, __ATOMIC_RELEASE);
-    const uint32_t nomHz = __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
-    if (nomHz != 60u || (count & 1u) == 0u) {
-        const uint64_t now = edge;
-        const uint64_t previous = __atomic_load_n(&gVblankLast, __ATOMIC_RELAXED);
-        if (previous) gVblankInterval = now - previous;
-        __atomic_store_n(&gVblankLast, now, __ATOMIC_RELAXED);
+    if (fired & kVblankBit) {
+        const uint32_t count = gVblankCount + 1u;
+        gVblankCount = count;
+        const uint64_t last = __atomic_exchange_n(&gPhysicalEdge, edge, __ATOMIC_RELAXED);
+        if (last) __atomic_store_n(&gPhysicalPeriod, edge - last, __ATOMIC_RELEASE);
+        const uint32_t nomHz = __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
+        if (nomHz != 60u || (count & 1u) == 0u) {
+            const uint64_t now = edge;
+            const uint64_t previous = __atomic_load_n(&gVblankLast, __ATOMIC_RELAXED);
+            if (previous) gVblankInterval = now - previous;
+            __atomic_store_n(&gVblankLast, now, __ATOMIC_RELAXED);
+        }
+        regs[kVblankClear / 4u] = kVblankBit;
+        __asm__ volatile("dsb sy" ::: "memory");
     }
-    regs[kVblankClear / 4u] = kVblankBit;
-    __asm__ volatile("dsb sy" ::: "memory");
+    if (fired & kExtVblankBit) {
+        regs[kVblankClear / 4u] = kExtVblankBit;
+        __asm__ volatile("dsb sy" ::: "memory");
+        __atomic_fetch_add(&gExtVblankCount, 1u, __ATOMIC_RELAXED);
+        Tb710fuExtVblankCb cb = __atomic_load_n(&gExtVblankCb, __ATOMIC_ACQUIRE);
+        if (cb) {
+            void *ctx = __atomic_load_n(&gExtVblankCtx, __ATOMIC_ACQUIRE);
+            cb(edge, mach_continuous_time(), ctx);
+        }
+    }
 }
 
 void vblankSetLocked(bool on)
 {
     volatile uint32_t *regs = gVblankRegs;
     if (!regs || gVblankActive == on) return;
+    const bool irqPrev = vblankLockIrq();
     const uint32_t mask = regs[kVblankEnable / 4u];
     if (!on) regs[kVblankEnable / 4u] = mask & ~kVblankBit;
     regs[kVblankClear / 4u] = kVblankBit;
@@ -2605,8 +2826,45 @@ void vblankSetLocked(bool on)
         __asm__ volatile("dsb sy" ::: "memory");
     }
     gVblankActive = on;
+    vblankUnlockIrq(irqPrev);
 }
 }  // namespace
+
+extern "C" void tb710fu_ext_vblank_register(void (*cb)(uint64_t, uint64_t, void *), void *ctx)
+{
+    __atomic_store_n(&gExtVblankCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gExtVblankCb, cb, __ATOMIC_RELEASE);
+}
+
+extern "C" void tb710fu_ext_vblank_enable(bool on)
+{
+    if (!gVblankRegistered || gVblankFailed) {
+        __atomic_store_n(&gExtVblankActive, false, __ATOMIC_RELEASE);
+        return;
+    }
+    volatile uint32_t *regs = gVblankRegs;
+    if (!regs) return;
+    const bool irqPrev = vblankLockIrq();
+    const uint32_t mask = regs[kVblankEnable / 4u];
+    if (on) {
+        regs[kVblankClear / 4u] = kExtVblankBit;
+        __asm__ volatile("dsb sy" ::: "memory");
+        __atomic_store_n(&gExtVblankActive, true, __ATOMIC_RELEASE);
+        regs[kVblankEnable / 4u] = mask | kExtVblankBit;
+        __asm__ volatile("dsb sy" ::: "memory");
+    } else {
+        __atomic_store_n(&gExtVblankActive, false, __ATOMIC_RELEASE);
+        regs[kVblankEnable / 4u] = mask & ~kExtVblankBit;
+        regs[kVblankClear / 4u] = kExtVblankBit;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    vblankUnlockIrq(irqPrev);
+}
+
+extern "C" uint32_t tb710fu_ext_vblank_count(void)
+{
+    return __atomic_load_n(&gExtVblankCount, __ATOMIC_ACQUIRE);
+}
 
 static void tb710fu_vblank_switch_quiet(bool quiet)
 {
@@ -3250,23 +3508,26 @@ extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display, uint
     return rc;
 }
 
+extern "C" bool native_legacy_parent_hotplug_notify(void *display, uint64_t state);
+
 extern "C" void native_legacy_hotplug_notify(void *display, uint64_t state)
 {
-    /* The family's hotPlug_notify is non-virtual and has no adopted vtable slot;
-     * this backend publishes the state directly instead. What the panel
-     * connection carries is one word - the gated setter
-     * (__ZN25IOMobileFramebufferLegacy23set_hotPlug_state_gatedEj, 26C5035r)
-     * stores state at instance +0x2380 and get_digital_out_state_gated() reads
-     * it back for the user client - so writing it here keeps the connected
-     * answer WindowServer reads at boot. Only the workloop notification push
-     * that hotPlug_notify's runAction performs is still missing. */
+    /* Call the real 26C5035r IOMobileFramebufferLegacy::hotPlug_notify(uint64_t)
+     * at vtable slot 382 (0xfffffe000ac2e954) whenever the family's fCommandGate
+     * at instance +0x2108 is live. */
     gHotplugSends = gHotplugSends + 1;
-    if (display) {
-        uint32_t value = (uint32_t)state;
-        memcpy((unsigned char *)display + kLegacyHotPlugState, &value, sizeof(value));
+    if (!display) return;
+    uintptr_t gate = 0;
+    memcpy(&gate, (const unsigned char *)display + kLegacyNotifyObjectOffset, sizeof(gate));
+    if (gate && native_legacy_parent_hotplug_notify(display, state)) {
+        printf("TB710FU GopDisplay: hotplug state %llu delivered via live slot 382\n",
+               (unsigned long long)state);
+        return;
     }
-    printf("TB710FU GopDisplay: hotplug state %llu published to the family\n",
-           (unsigned long long)state);
+    uint32_t value = (uint32_t)state;
+    memcpy((unsigned char *)display + kLegacyHotPlugState, &value, sizeof(value));
+    printf("TB710FU GopDisplay: hotplug state %llu published to +0x2380 (gate=%p)\n",
+           (unsigned long long)state, (void *)gate);
 }
 
 extern "C" OSObject *native_legacy_ioav_timing(const void *data, uint32_t standardType, uint32_t timingStandard)

@@ -18,6 +18,7 @@
 //
 // Nothing here is reachable unless the kernel is booted with tb710fu-gop=1.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IODeviceMemory.h>
@@ -128,12 +129,20 @@ static OSData *tb710fu_display_edid(void)
 }
 extern "C" void tb710fu_gop_meta_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
+extern "C" void tb710fu_ext_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuExternalDisplay.cpp");
+extern "C" IOService *tb710fu_external_display_allocate(void);
+extern "C" bool tb710fu_ext_display_is_registered(void) __attribute__((weak_import));
 
 namespace {
 volatile uint32_t gGopStarted = 0;
 const OSMetaClass *gLegacyParent = nullptr;
 uintptr_t gLegacyVtable = 0;
 uint64_t *gLegacyTable = nullptr;
+uint64_t *gExtTable = nullptr;
+IOService *gExtProvider = nullptr;
+IOService *gExtDisplay = nullptr;
+bool gExtDtAttached = false;
+IOLock *gExtDtLock = nullptr;
 
 // Resolve one live family vtable entry for this call site.
 //
@@ -270,6 +279,56 @@ extern "C" void native_tb710fu_gop_adopt(void *object)
     *(uintptr_t *)object = (uintptr_t)ptrauth_sign_unauthenticated(gLegacyTable, ptrauth_key_cxx_vtable_pointer, vdisc);
 }
 
+extern "C" void native_tb710fu_ext_adopt(void *object)
+{
+    if (!object || !gLegacyVtable) {
+        return;
+    }
+    uintptr_t rawStatic = *(uintptr_t *)object;
+    uintptr_t staticTable = (uintptr_t)ptrauth_strip((void *)rawStatic, ptrauth_key_cxx_vtable_pointer);
+    if (!staticTable) {
+        return;
+    }
+    if (!gExtTable) {
+        uint64_t *table = (uint64_t *)IOMallocZero(sizeof(uint64_t) * TB710FU_GOP_SLOT_COUNT);
+        if (!table) {
+            printf("TB710FU ExtDisplay: no memory for adopted vtable\n");
+            return;
+        }
+        const uint64_t *origWords = (const uint64_t *)gLegacyVtable;
+        const uint64_t *ownedWords = (const uint64_t *)staticTable;
+        for (unsigned slot = 0; slot < TB710FU_GOP_SLOT_COUNT; slot++) {
+            uint64_t src = legacySlotIsOwned(slot) ? ownedWords[slot] : origWords[slot];
+            void *stripped = ptrauth_strip((void *)(uintptr_t)src, ptrauth_key_function_pointer);
+            uint64_t disc = ptrauth_blend_discriminator(&table[slot], tb710fu_gop_slot_diversity[slot]);
+            table[slot] = (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated(stripped, ptrauth_key_function_pointer, disc);
+        }
+        gExtTable = table;
+        printf("TB710FU ExtDisplay: adopted %u legacy + 6 base overrides (resigned at %p)\n",
+               TB710FU_GOP_OWNED_COUNT, (void *)table);
+    }
+    uint64_t vdisc = ptrauth_blend_discriminator(object, 0xcda1u);
+    *(uintptr_t *)object = (uintptr_t)ptrauth_sign_unauthenticated(gExtTable, ptrauth_key_cxx_vtable_pointer, vdisc);
+}
+
+/* Deferred DT publication (adapted from UniXNU-sheng PR #332): while no external
+ * monitor has plugged in yet, /arm-io/dispext0 is detached from gIODTPlane so
+ * WindowServer / CoreDisplay see Ref_FB == Act_FB == 1 with zero boot/UI drag. */
+extern "C" void tb710fu_ext_display_publish_dt(void)
+{
+    if (gExtDtLock) IOLockLock(gExtDtLock);
+    if (!gExtDtAttached && gExtProvider) {
+        IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+        if (dtParent) {
+            gExtProvider->setName("dispext0", gIODTPlane);
+            gExtDtAttached = gExtProvider->attachToParent(dtParent, gIODTPlane);
+            OSSafeReleaseNULL(dtParent);
+            printf("TB710FU ExtDisplay: published /arm-io/dispext0 (ok=%d)\n", gExtDtAttached ? 1 : 0);
+        }
+    }
+    if (gExtDtLock) IOLockUnlock(gExtDtLock);
+}
+
 // Qualified base calls in NativeLegacyDisplay.cpp are routed here: the live
 // original slot, never a linked symbol.
 extern "C" void native_legacy_parent_free(void *display)
@@ -344,6 +403,18 @@ extern "C" void native_legacy_parent_create_default_surface(void *display)
 {
     typedef void (*Fn)(void *);
     legacyEntry<Fn>(420)(display);
+}
+
+extern "C" bool native_legacy_parent_hotplug_notify(void *display, uint64_t state)
+{
+    if (!display || !gLegacyVtable) {
+        return false;
+    }
+    /* Slot 382 in 26C5035r is __ZN25IOMobileFramebufferLegacy14hotPlug_notifyEy
+     * (fixture VA 0xfffffe000ac2e954, div 0x786c). */
+    typedef void (*Fn)(void *, uint64_t);
+    legacyEntry<Fn>(382)(display, state);
+    return true;
 }
 
 /* The GOP range needs an owner, but not the global one. pl43 published it on
@@ -644,7 +715,8 @@ extern "C" void native_tb710fu_gop_display_start(void)
         return;
     }
     tb710fu_gop_meta_init();
-    printf("TB710FU GopDisplay: NativeLegacyDisplay metaclass installed\n");
+    tb710fu_ext_meta_init();
+    printf("TB710FU GopDisplay: NativeLegacyDisplay + Tb710fuExternalDisplay metaclasses installed\n");
     OSReturn status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess) {
         printf("TB710FU GopDisplay: postModLoad failed %x\n", status);
@@ -761,6 +833,93 @@ extern "C" void native_tb710fu_gop_display_start(void)
         printf("TB710FU GopDisplay: registerService\n");
         display->registerService();
         printf("TB710FU GopDisplay: registered\n");
+
+        /* Prepare second genuine IOMobileFramebufferLegacy under /arm-io/dispext0
+         * for native macOS external DisplayPort/HDMI displays (isMainDisplay() == false).
+         * With PR #332 deferred registration, /arm-io/dispext0 is detached from gIODTPlane
+         * right after start() until the first real DP hotplug occurs. */
+        unsigned dpEnable = 1;
+        (void)PE_parse_boot_argn("tb710fu-dp", &dpEnable, sizeof(dpEnable));
+        unsigned dpDisable = 0;
+        (void)PE_parse_boot_argn("tb710fu-dp-disable", &dpDisable, sizeof(dpDisable));
+        if (dpEnable != 0u && !dpDisable) {
+            if (!gExtDtLock) gExtDtLock = IOLockAlloc();
+            IOService *extProvider = allocate_gop_provider();
+            IORegistryEntry *armIo = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+            if (extProvider && armIo) {
+                extProvider->setName("TB710FUExternalProvider");
+                bool extNubOk = extProvider->attach(resources);
+                if (extNubOk) (void)extProvider->start(resources);
+                bool extDtOk = false;
+                const char extType[] = "ext-display-subsystem";
+                OSData *extTypeData = OSData::withBytes(extType, sizeof(extType));
+                if (extNubOk && extTypeData && extProvider->setProperty("device_type", extTypeData)) {
+                    extProvider->setProperty("external", kOSBooleanTrue);
+                    extProvider->setName("dispext0", gIODTPlane);
+                    extDtOk = extProvider->attachToParent(armIo, gIODTPlane);
+                }
+                OSSafeReleaseNULL(extTypeData);
+                IOService *extDisp = (extNubOk && extDtOk) ? tb710fu_external_display_allocate() : nullptr;
+                if (extDisp) {
+                    extDisp->retain();
+                    extDisp->release();
+                    if (extDisp->init()) {
+                        extDisp->setProperty("IOClass", "IOMobileFramebuffer");
+                        extDisp->setProperty("IOMatchCategory", "IOMobileFramebuffer");
+                        extDisp->setProperty("IOProviderClass", extProvider->getMetaClass()->getClassName());
+                        extDisp->setProperty("external", kOSBooleanTrue);
+                        extDisp->setName("IOMobileFramebuffer");
+                        SInt32 extScore = 0;
+                        bool extAttached = false;
+                        bool extStarted = false;
+                        if (extDisp->probe(extProvider, &extScore) == extDisp) {
+                            extAttached = extDisp->attach(extProvider);
+                            if (extAttached) extStarted = extDisp->start(extProvider);
+                        }
+                        if (extStarted) {
+                            if (gExtDtLock) IOLockLock(gExtDtLock);
+                            gExtProvider = extProvider;
+                            gExtDisplay = extDisp;
+                            gExtDtAttached = extDtOk;
+                            extProvider = nullptr;
+                            extDisp = nullptr;
+                            const bool alreadyReg = (&tb710fu_ext_display_is_registered != nullptr) &&
+                                                    tb710fu_ext_display_is_registered();
+                            if (gExtDtAttached && !alreadyReg) {
+                                gExtProvider->detachFromParent(armIo, gIODTPlane);
+                                gExtDtAttached = false;
+                            }
+                            if (gExtDtLock) IOLockUnlock(gExtDtLock);
+                            printf("TB710FU ExtDisplay: armed /arm-io/dispext0 (deferred_reg=%d)\n",
+                                   alreadyReg ? 0 : 1);
+                        } else {
+                            if (extAttached) extDisp->detach(extProvider);
+                            printf("TB710FU ExtDisplay: attach/start failed (att=%d)\n",
+                                   extAttached ? 1 : 0);
+                        }
+                    } else {
+                        printf("TB710FU ExtDisplay: init failed\n");
+                    }
+                    OSSafeReleaseNULL(extDisp);
+                } else {
+                    printf("TB710FU ExtDisplay: provider/dt/alloc failed nub=%d dt=%d\n",
+                           extNubOk ? 1 : 0, extDtOk ? 1 : 0);
+                }
+                if (extProvider) {
+                    if (extDtOk) extProvider->detachFromParent(armIo, gIODTPlane);
+                    if (extNubOk) {
+                        extProvider->stop(resources);
+                        extProvider->detach(resources);
+                    }
+                    extProvider->release();
+                }
+            } else {
+                printf("TB710FU ExtDisplay: skipped (provider=%p armIo=%p)\n",
+                       (void *)extProvider, (void *)armIo);
+                OSSafeReleaseNULL(extProvider);
+            }
+            OSSafeReleaseNULL(armIo);
+        }
     }
     display->release();
     resources->release();

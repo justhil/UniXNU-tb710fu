@@ -28,6 +28,7 @@
 #include "CdcKernelTap.h"
 #include "CdcQcomRpmh.h"
 #include "CdcTransportGuard.h"
+#include "Tb710fuCrashRing.h"
 
 #if !defined(__arm64__)
 #error The TB710FU USB adapter requires ARM64 cache and MMIO ordering.
@@ -2147,9 +2148,119 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
     thread_block(THREAD_CONTINUE_NULL);
 }
 
+/* 64 KiB warm-reboot persistent crash & milestone ring in stock ramoops_region tail. */
+static uintptr_t gCrashRingVa = 0;
+static volatile uint32_t gCrashWritePos = 0;
+static volatile uint32_t gCrashMarkSeq = 0;
+static uint64_t gCrashAutoRebootAfter = 0;
+static uint32_t gCrashAutoRebootEnabled = 1u;
+static struct tb710fu_crash_ring_snapshot gPrevCrashSnap;
+static char *gPrevCrashText = NULL;
+static size_t gPrevCrashTextCap = 16384u;
+
+static void crash_ring_mirror(const uint8_t *bytes, size_t length)
+{
+    const uintptr_t va = __atomic_load_n(&gCrashRingVa, __ATOMIC_ACQUIRE);
+    if (!va || !bytes || !length) return;
+    tb710fu_cr_append_bytes(va, &gCrashWritePos, bytes, length);
+}
+
+static void tb710fu_crash_ring_init(void)
+{
+    static uint32_t inited = 0u;
+    if (__atomic_exchange_n(&inited, 1u, __ATOMIC_ACQ_REL)) return;
+
+    unsigned autoReboot = 1u;
+    if (PE_parse_boot_argn("tb710fu-crash-reboot", &autoReboot, sizeof(autoReboot))) {
+        gCrashAutoRebootEnabled = autoReboot ? 1u : 0u;
+    }
+    clock_interval_to_deadline(25000u, NSEC_PER_MSEC, &gCrashAutoRebootAfter);
+
+    const vm_offset_t va = ml_io_map(TB710FU_CRASH_RING_PA, TB710FU_CRASH_RING_BYTES);
+    if (!va) return;
+
+    gPrevCrashText = (char *)IOMallocData(gPrevCrashTextCap);
+    tb710fu_cr_capture_prev((uintptr_t)va, &gPrevCrashSnap,
+                            gPrevCrashText, gPrevCrashText ? gPrevCrashTextCap : 0u);
+    const uint32_t nextSeq = gPrevCrashSnap.valid ? (gPrevCrashSnap.boot_seq + 1u) : 1u;
+    __atomic_store_n(&gCrashWritePos, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCrashMarkSeq, 0u, __ATOMIC_RELEASE);
+    tb710fu_cr_reset_for_boot((uintptr_t)va, nextSeq);
+    __atomic_store_n(&gCrashRingVa, (uintptr_t)va, __ATOMIC_RELEASE);
+    tb710fu_cdc_log_tap_set_mirror(crash_ring_mirror);
+
+    if (gPrevCrashSnap.valid) {
+        cdc_log("TB710FU CrashRing: prev boot=%u panic=%u marks=%u last=%s prev=%s bytes=%u\n",
+                gPrevCrashSnap.boot_seq, gPrevCrashSnap.panic_flag, gPrevCrashSnap.mark_seq,
+                gPrevCrashSnap.last_mark, gPrevCrashSnap.prev_mark, gPrevCrashSnap.write_pos);
+    } else {
+        cdc_log("TB710FU CrashRing: initialized cold at 0x%llx (64 KiB, boot=%u)\n",
+                (unsigned long long)TB710FU_CRASH_RING_PA, nextSeq);
+    }
+}
+
+void tb710fu_crash_mark(const char *tag)
+{
+    const uintptr_t va = __atomic_load_n(&gCrashRingVa, __ATOMIC_ACQUIRE);
+    if (!va || !tag || !tag[0]) return;
+    tb710fu_cr_mark(va, &gCrashWritePos, &gCrashMarkSeq, tag);
+}
+
+size_t tb710fu_crash_ring_copy(char *out, size_t cap, int live)
+{
+    if (!out || cap < 64u) return 0u;
+    if (!live) {
+        if (!gPrevCrashSnap.valid) {
+            int n = snprintf(out, cap, "prev=none (cold boot or first crash-ring boot)\n");
+            return (n > 0 && (size_t)n < cap) ? (size_t)n : 0u;
+        }
+        int hdr = snprintf(out, cap,
+                           "prev_boot=%u panic=%u marks=%u last=%s prev=%s total_bytes=%u\n---\n",
+                           gPrevCrashSnap.boot_seq, gPrevCrashSnap.panic_flag,
+                           gPrevCrashSnap.mark_seq, gPrevCrashSnap.last_mark,
+                           gPrevCrashSnap.prev_mark, gPrevCrashSnap.write_pos);
+        if (hdr < 0 || (size_t)hdr >= cap) return 0u;
+        size_t off = (size_t)hdr;
+        if (gPrevCrashText && gPrevCrashSnap.text_len > 0u && off + 1u < cap) {
+            size_t avail = cap - 1u - off;
+            size_t take = gPrevCrashSnap.text_len;
+            const char *src = gPrevCrashText;
+            if (take > avail) {
+                src += (take - avail);
+                take = avail;
+            }
+            memcpy(out + off, src, take);
+            off += take;
+        }
+        out[off] = '\0';
+        return off;
+    }
+
+    const uintptr_t va = __atomic_load_n(&gCrashRingVa, __ATOMIC_ACQUIRE);
+    if (!va) {
+        int n = snprintf(out, cap, "live=unmapped\n");
+        return (n > 0 && (size_t)n < cap) ? (size_t)n : 0u;
+    }
+    struct tb710fu_crash_ring_snapshot cur;
+    tb710fu_cr_capture_prev(va, &cur, NULL, 0u);
+    int hdr = snprintf(out, cap,
+                       "live_boot=%u panic=%u marks=%u last=%s prev=%s total_bytes=%u\n---\n",
+                       cur.boot_seq, cur.panic_flag, cur.mark_seq,
+                       cur.last_mark, cur.prev_mark, cur.write_pos);
+    if (hdr < 0 || (size_t)hdr >= cap) return 0u;
+    size_t off = (size_t)hdr;
+    if (off + 2u < cap) {
+        tb710fu_cr_capture_prev(va, &cur, out + off, cap - off);
+        off += cur.text_len;
+    }
+    out[off] = '\0';
+    return off;
+}
+
 // BSD queues optional USB capture and proceeds immediately to root discovery.
 void tb710fu_cdc_start(void)
 {
+    tb710fu_crash_ring_init();
     /* Lift SM8650 CPU EPSS domains out of the 480/499 MHz boot floor before UFS/APFS mount. */
     if (tb710fu_cpufreq_start) {
         tb710fu_cpufreq_start();
@@ -2365,10 +2476,27 @@ static int cdc_panic_cmd_safe(unsigned cmd)
  */
 int tb710fu_cdc_panic_drain(unsigned milliseconds)
 {
+    const uintptr_t crVa = __atomic_load_n(&gCrashRingVa, __ATOMIC_ACQUIRE);
+    if (crVa) {
+        tb710fu_cr_wr32(crVa, TB710FU_CR_OFF_PANIC_FLAG, 1u);
+        tb710fu_cr_dsb();
+    }
     /* Same ownership proof as tb710fu_cdc_panic_loop(): without a completed
      * start() there is no event ring and no pull-up, and touching the core
      * from a panic context is the only risk left. */
-    if (!cdc_panic_channel_live()) return 0;
+    if (!cdc_panic_channel_live()) {
+        /* When running on dock/OTG (no PC CDC cable attached) after early boot
+         * has settled (>25s), warm-reset automatically instead of hanging in a
+         * black screen so the next boot immediately exposes the full panic log
+         * via kern.tb710fu_last_crash. */
+        if (crVa && gCrashAutoRebootEnabled && mach_absolute_time() >= gCrashAutoRebootAfter) {
+            tb710fu_cr_wr32(crVa, TB710FU_CR_OFF_PANIC_FLAG, 2u);
+            tb710fu_cr_dsb();
+            cdc_delay(NULL, 1500000u);
+            cdc_psci_system_reset();
+        }
+        return 0;
+    }
     cdc_panic_handover();
     uint64_t deadline = 0;
     clock_interval_to_deadline(milliseconds ? milliseconds : 1u, NSEC_PER_MSEC, &deadline);

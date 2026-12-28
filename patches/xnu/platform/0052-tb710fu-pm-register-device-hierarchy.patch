@@ -1,0 +1,41 @@
+Fix(iokit): walk provider chain in IOPlatformExpert::PMRegisterDevice to build real PM parent-child hierarchy
+
+Vanilla IOPlatformExpert::PMRegisterDevice(theNub, theDevice) ignores theNub and
+unconditionally attaches every caller directly to IOPMrootDomain (root->addPowerChild).
+On platforms whose IOPlatformExpert subclass (ArmDTPlatform) does not override
+PMRegisterDevice, Apple's USB Host stack loses its entire power hierarchy:
+  - AppleUSB20XHCIPort / AppleUSB30XHCIPort attach to IOPMrootDomain instead of Tb710fuXhci;
+  - IOUSBHostDevice attaches to IOPMrootDomain instead of its parent port / hub port;
+  - AppleUSB20XHCIPort and downstream hub ports therefore have 0 power children and
+    immediately suspend into U3 right after setAddress (before GET_DESCRIPTOR), causing
+    persistent 0xe00002ed enumeration failures on USB 2.0 hubs and downstream hub ports.
+
+Match AppleARMPE::PMRegisterDevice behavior: walk theNub -> getProvider() until
+finding the nearest ancestor already in gIOPowerPlane (guarding against self-cycles),
+falling back to IOPMrootDomain when no provider is in gIOPowerPlane.
+
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -554,7 +554,20 @@
+ void
+ IOPlatformExpert::PMRegisterDevice(IOService * theNub, IOService * theDevice)
+ {
+-	root->addPowerChild( theDevice );
++	IOService * parent = theNub;
++
++	while (parent != NULL) {
++		if ((parent != theDevice) && parent->inPlane(gIOPowerPlane)) {
++			break;
++		}
++		parent = parent->getProvider();
++	}
++
++	if (parent == NULL) {
++		parent = root;
++	}
++
++	parent->addPowerChild( theDevice );
+ }
+ 
+ //*********************************************************************************

@@ -6,6 +6,7 @@
 
 void tb710fu_cdc_log_tap_putc(char byte);
 void tb710fu_cdc_log_tap_append(const char *bytes, size_t length);
+void tb710fu_cdc_log_tap_set_mirror(void (*mirror)(const uint8_t *bytes, size_t length));
 size_t tb710fu_cdc_log_tap_copy(uint8_t *out, size_t capacity);
 int tb710fu_cdc_log_tap_consume(size_t length);
 /* Span pair used by the USB transport: read reports the ring position just past
