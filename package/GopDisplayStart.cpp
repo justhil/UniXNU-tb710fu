@@ -842,15 +842,24 @@ extern "C" void native_tb710fu_gop_display_start(void)
                         extDisp->setProperty("IOProviderClass", extProvider->getMetaClass()->getClassName());
                         extDisp->setProperty("external", kOSBooleanTrue);
                         extDisp->setName("IOMobileFramebuffer");
-                        if (extDisp->attach(extProvider) && extDisp->start(extProvider)) {
-                            extDisp->registerService();
+                        SInt32 extScore = 0;
+                        bool extAttached = false;
+                        bool extStarted = false;
+                        if (extDisp->probe(extProvider, &extScore) == extDisp) {
+                            extAttached = extDisp->attach(extProvider);
+                            if (extAttached) extStarted = extDisp->start(extProvider);
+                        }
+                        if (extStarted) {
+                            /* IOMobileFramebufferLegacy::start() already invoked registerService(). */
                             gExtProvider = extProvider;
                             gExtDisplay = extDisp;
                             extProvider = nullptr;
                             extDisp = nullptr;
-                            printf("TB710FU ExtDisplay: registered /arm-io/dispext0\n");
+                            printf("TB710FU ExtDisplay: attached & started /arm-io/dispext0\n");
                         } else {
-                            printf("TB710FU ExtDisplay: attach/start failed\n");
+                            if (extAttached) extDisp->detach(extProvider);
+                            printf("TB710FU ExtDisplay: attach/start failed (att=%d)\n",
+                                   extAttached ? 1 : 0);
                         }
                     } else {
                         printf("TB710FU ExtDisplay: init failed\n");

@@ -350,6 +350,16 @@ static void testDpPhy() {
     assert(mmio32(0x088e8000ULL + 0x2a00u + 0x0c8u) == 0x14u); /* SPARE0: norm (0x10) | 4 lanes */
     assert(mmio32(0x088e8000ULL + 0x2a00u + 0x070u) == 0x00u); /* VCO_DIV HBR3 */
 
+    /* 4b. Live USB3 host + 4-lane C2DP: NEVER touch QSERDES_RXA (0x1200) or assert SW_USB3PHY_RESET */
+    mmio32(0x088e8000ULL + 0x1200u + 0x000u) = 0xa5a55a5au;
+    mmio32(0x088e8000ULL + 0x0000u + 0x01cu) = 0x03u; /* only DP reset bits set, USB3 reset bit 2 clear */
+    Usb3Phy::state.ready = true;
+    assert(DpPhy::initAux(true, true));
+    assert(mmio32(0x088e8000ULL + 0x1200u + 0x000u) == 0xa5a55a5au);
+    assert((mmio32(0x088e8000ULL + 0x0000u + 0x01cu) & 0x07u) == 0x00u);
+    assert(mmio32(0x088e8000ULL + 0x0000u + 0x000u) == 0x02u);
+    Usb3Phy::state.ready = false;
+
     /* 5. Pixel clock M/N/D math for widebus (pclk/2) from 1350 MHz VCO_DIV */
     uint32_t m = 0, n = 0;
     assert(DpPhy::configurePixelClock(148500u / 2u, 5400u, &m, &n));
@@ -585,6 +595,22 @@ static void testGopSupportStartAndExtAbiInvariants() {
     assert(extDisp.find("native_legacy_ioav_color(2u, 8u, 0u, 0u, 0u, 1u, false") != std::string::npos);
     /* External display MUST use Q32.32 interval in getRefreshAttributes */
     assert(extDisp.find("(1ull << 32) / hz") != std::string::npos);
+    /* Slot 462 (collectCompletionReports) MUST dispatch swap_info + relbufinfo on macOS 26C5035r */
+    const auto posCollect = extDisp.find("IOReturn collectCompletionReports(uint32_t swapID");
+    const auto posCrc = extDisp.find("IOReturn notifyCrcReady(");
+    const auto posSwapInfo = extDisp.find("native_legacy_swap_info_dispatch(this");
+    const auto posRelbuf = extDisp.find("native_legacy_relbufinfo_notify_dispatch(this");
+    assert(posCollect != std::string::npos && posCrc != std::string::npos);
+    assert(posSwapInfo > posCollect && posSwapInfo < posCrc);
+    assert(posRelbuf > posCollect && posRelbuf < posCrc);
+    /* NEVER write CFBoolean to IOMFBDisplayRefresh or set +0x8c (kMacApiPowerOff) = 1 without slot 469 */
+    assert(extDisp.find("setProperty(\"IOMFBDisplayRefresh\", kOSBooleanTrue)") == std::string::npos);
+    assert(extDisp.find("[kMacApiPowerOff] = 1") == std::string::npos);
+    /* bgColor MUST be read from kRequestMasks + 8, never kRequestOptions + 0 */
+    assert(extDisp.find("bytes + kRequestMasks + 8") != std::string::npos);
+    assert(extDisp.find("memcpy(&bgColor, bytes + kRequestOptions") == std::string::npos);
+    /* Hardware INTF_0 VSync MUST be unmasked on hotplug IN */
+    assert(extDisp.find("tb710fu_ext_vblank_enable(true)") != std::string::npos);
     /* 16-slot SMMU expansion active in patch 0017 */
     assert(dpuPatch.find("kDpuSlots = 16") != std::string::npos);
 

@@ -29,11 +29,6 @@ constexpr uint32_t kComSwiCtrl = 0x0cu;
 constexpr uint32_t kComTypecCtrl = 0x10u;
 constexpr uint32_t kComResetOvrdCtrl = 0x1cu;
 
-/* USB3 PCS registers inside QMP combo PHY (quiesced only when claiming 4-lane DP-only) */
-constexpr uint32_t kOffUsb3PcsReset = 0x1200u + 0x000u;
-constexpr uint32_t kOffUsb3PcsPower = 0x1200u + 0x004u;
-constexpr uint32_t kOffUsb3PcsStart = 0x1200u + 0x008u;
-
 /* DP PHY registers (relative to kOffDpPhy) */
 constexpr uint32_t kPhyCfg = 0x010u;
 constexpr uint32_t kPhyCfg1 = 0x014u;
@@ -273,24 +268,19 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
     constexpr uint32_t kRstUsb3 = 0x0cu;
     constexpr uint32_t kRstAll  = 0x3fu;
 
-    if (Usb3Phy::state.ready && !dpOnly4Lane) {
-        /* Combo dock (2-lane DP + USB3): keep live USB3 PCS untouched; only bring DP mode up. */
+    if (Usb3Phy::state.ready) {
+        /* Live USB3 host/combo: NEVER touch USB3 QSERDES RXA or assert SW_USB3PHY_RESET
+         * underneath a running DWC3/xHCI (which stalls pipe_clk and hangs Aggre NoC).
+         * Only update QMP COM mux/reset-override bits for 2-lane combo vs 4-lane DP-only. */
         wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, rd(gPhy.qmp, kOffCom + kComPowerDownCtrl) | 0x01u);
         wr(gPhy.qmp, kOffCom + kComTypecCtrl, 0x02u | (reverse ? 0x01u : 0x00u));
-        wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, 0x03u); /* USB3_MODE | DP_MODE */
+        wr(gPhy.qmp, kOffCom + kComPhyModeCtrl, dpOnly4Lane ? 0x02u : 0x03u);
         wr(gPhy.qmp, kOffCom + kComSwiCtrl, rd(gPhy.qmp, kOffCom + kComSwiCtrl) & ~0x03u);
         const uint32_t ovrd = rd(gPhy.qmp, kOffCom + kComResetOvrdCtrl);
-        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, ovrd & ~kRstDp);
+        wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, ovrd & (dpOnly4Lane ? ~kRstDp : ~(kRstDp | kRstUsb3)));
+        wr(gPhy.qmp, kOffCom + kComSwReset, rd(gPhy.qmp, kOffCom + kComSwReset) & ~0x01u);
         IODelay(10);
     } else {
-        /* If USB3 PHY was started earlier (e.g. host role arrived before Pin C/E 4-lane C2DP
-         * AltMode), quiesce USB3 PCS cleanly before claiming all 4 SuperSpeed lanes for DP. */
-        if (Usb3Phy::state.ready && dpOnly4Lane) {
-            wr(gPhy.qmp, kOffUsb3PcsReset, rd(gPhy.qmp, kOffUsb3PcsReset) | 1u);
-            wr(gPhy.qmp, kOffUsb3PcsStart, rd(gPhy.qmp, kOffUsb3PcsStart) & ~3u);
-            wr(gPhy.qmp, kOffUsb3PcsPower, rd(gPhy.qmp, kOffUsb3PcsPower) & ~1u);
-            IODelay(20);
-        }
         /* Override HW resets via *_MUX bits before changing mode/orientation. */
         wr(gPhy.qmp, kOffCom + kComPowerDownCtrl, 0x01u);
         wr(gPhy.qmp, kOffCom + kComResetOvrdCtrl, kRstAll);
