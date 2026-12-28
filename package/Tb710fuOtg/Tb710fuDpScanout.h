@@ -197,7 +197,7 @@ static bool isActive() {
     return __atomic_load_n(&gScanout.active, __ATOMIC_ACQUIRE) != 0u;
 }
 
-static bool isStopping() {
+static inline bool isStopping() {
     return __atomic_load_n(&gScanout.stopping, __ATOMIC_ACQUIRE) != 0u;
 }
 

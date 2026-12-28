@@ -77,8 +77,10 @@ extern volatile uint32_t native_ufs_dpu_state;
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 
 IOService *tb710fu_external_display_allocate(void);
-void tb710fu_ext_display_stats(uint32_t out[12]);
+void tb710fu_ext_display_stats(uint32_t out[16]);
 }
+
+class Tb710fuExternalDisplay;
 
 namespace {
 
@@ -264,8 +266,7 @@ static inline void extCrashMark(const char *tag) {
     if (&tb710fu_crash_mark != nullptr && tag) tb710fu_crash_mark(tag);
 }
 
-class Tb710fuExternalDisplay;
-static Tb710fuExternalDisplay *volatile gExtInstance = nullptr;
+static ::Tb710fuExternalDisplay *volatile gExtInstance = nullptr;
 
 struct ExtDirectSlot {
     OSObject *surface;

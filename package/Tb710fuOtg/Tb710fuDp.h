@@ -574,7 +574,7 @@ static int writeLaneLevels(uint32_t linkRateMbps, uint32_t lanes, uint8_t v, uin
     DpPhy::setSwingPre(linkRateMbps, v, p);
     uint8_t laneBuf[4];
     const uint8_t laneByte = (uint8_t)(v | (v >= 3u ? 0x04u : 0u) |
-                                       (p << 3) | (p >= 3u ? 0x20u : 0u));
+                                       ((uint32_t)p << 3) | (p >= 3u ? 0x20u : 0u));
     for (uint32_t i = 0; i < lanes; ++i) laneBuf[i] = laneByte;
     return auxDpcdWrite(0x00103u, laneBuf, lanes);
 }

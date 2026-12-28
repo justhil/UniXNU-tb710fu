@@ -257,6 +257,11 @@ extern "C" bool tb710fu_cdc_usb3_supply(int) __attribute__((weak));
 
 extern "C" bool tb710fu_cdc_usb3_supply(int) { return true; }
 extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t, uint32_t) { return 0u; }
+extern "C" void tb710fu_crash_mark(const char *) {}
+extern "C" size_t tb710fu_crash_ring_copy(char *out, size_t cap, int) {
+    if (out && cap) out[0] = '\0';
+    return 0u;
+}
 
 extern "C" int tb710fu_geni_prepare(Tb710fuGeni *, const Tb710fuGeniIo *, uint8_t, int) { return 0; }
 extern "C" int tb710fu_geni_write(Tb710fuGeni *, const uint8_t *buf, uint32_t len) {
