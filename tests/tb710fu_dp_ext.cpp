@@ -1246,7 +1246,10 @@ static void testDockTiming() {
                     assert(mmio32(intf + 0x24) == vend);
                     assert(mmio32(intf + 0x60) == (single ? 0x10u : 0x01000011u));
                     assert(mmio32(intf + 0x90) == (single ? 0x213fu : 0x2100u));
-                    if (single) assert(mmio32(intf + 0x34) == vend);
+                    // DP ACTIVE spans whole lines; DISPLAY stops at the last visible pixel.
+                    assert(mmio32(intf + 0x2c) == vstart);
+                    assert(mmio32(intf + 0x34) == vstart + (hd ? 720u : 1080u) * clocks - 1u);
+                    assert(mmio32(intf + 0x34) - vend == (hd ? 370u : 280u) / div);
                 }
                 assert(mmio32(link + 0x1c) == ((lines << 16) | total));
                 assert(mmio32(link + 0x20) == (((hd ? 25u : 41u) << 16) | start));

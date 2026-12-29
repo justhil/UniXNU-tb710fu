@@ -756,7 +756,9 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     /* 4. Program INTF_0 from the same line timing as P0. */
     const auto t = intfTiming(m, singlePixel);
     const uint32_t vTotal = (uint32_t)m.v_active + m.v_blank;
-    const uint32_t actVEnd = singlePixel ? t.vEnd : t.vStart + h * t.total - 1u;
+    // DP ACTIVE_V spans complete lines from the first active pixel. Only
+    // DISPLAY_V_END excludes the horizontal blank at the end of the image.
+    const uint32_t actVEnd = t.vStart + h * t.total - 1u;
     const uint32_t polCtl     = ((uint32_t)(m.v_sync_neg & 1u) << 1) | (uint32_t)(m.h_sync_neg & 1u);
 
     wr(kIntf0 + kIntfMux, 0x000f0004u); /* PINGPONG_4 -> INTF_0 */
