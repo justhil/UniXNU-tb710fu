@@ -178,6 +178,21 @@ static inline bool tb710fuDpFitImage(void *dst, Tb710fuDpImage out, const void *
     const uint32_t denom = 2u * w;
     const uint32_t first = in.width / denom, advance = in.width / w;
     const uint32_t residual = 2u * (in.width % w);
+    // RGhA is interleaved, potentially unaligned. Reading one whole pixel
+    // is safe after fits(8), including the last pixel of a short final row.
+    auto readPixel = [halfTable](const uint8_t *p) -> uint32_t {
+        if (!halfTable) {
+            uint32_t bgra;
+            __builtin_memcpy(&bgra, p, sizeof(bgra));
+            return bgra;
+        }
+        uint16_t rgba[4];
+        __builtin_memcpy(rgba, p, sizeof(rgba));
+        auto channel = [halfTable](uint16_t v) -> uint32_t {
+            return (v & 0x8000u) ? 0u : halfTable[v];
+        };
+        return 0xff000000u | (channel(rgba[0]) << 16) | (channel(rgba[1]) << 8) | channel(rgba[2]);
+    };
     uint32_t lastY = ~0u;
     for (uint32_t y = 0; y < out.height; ++y) {
         auto *row = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(dst) + y * out.stride);
@@ -198,29 +213,21 @@ static inline bool tb710fuDpFitImage(void *dst, Tb710fuDpImage out, const void *
             __builtin_memcpy(row + left, line, w * 4u);
             continue;
         }
-        if (!halfTable && w == 2u * in.width) {
+        if (w == 2u * in.width) {
+            // 1080p on a 4K timing: convert once, duplicate the packed pixel.
             for (uint32_t x = 0; x < in.width; ++x) {
-                uint32_t pixel;
-                __builtin_memcpy(&pixel, line + 4u * x, sizeof(pixel));
+                const auto pixel = readPixel(line + bpp * x);
                 row[left + 2u * x] = row[left + 2u * x + 1u] = pixel;
             }
             continue;
         }
+        if (w == in.width) {
+            for (uint32_t x = 0; x < w; ++x) row[left + x] = readPixel(line + bpp * x);
+            continue;
+        }
         uint32_t sx = first, rem = in.width % denom;
         for (uint32_t x = 0; x < w; ++x) {
-            const auto *p = line + sx * bpp;
-            uint32_t pixel;
-            if (!halfTable) {
-                __builtin_memcpy(&pixel, p, sizeof(pixel));
-            } else {
-                uint16_t rgb[3];
-                __builtin_memcpy(rgb, p, sizeof(rgb));
-                auto channel = [halfTable](uint16_t v) -> uint32_t {
-                    return (v & 0x8000u) ? 0u : halfTable[v];
-                };
-                pixel = 0xff000000u | (channel(rgb[0]) << 16) | (channel(rgb[1]) << 8) | channel(rgb[2]);
-            }
-            row[left + x] = pixel;
+            row[left + x] = readPixel(line + sx * bpp);
             sx += advance;
             rem += residual;
             if (rem >= denom) { rem -= denom; ++sx; }

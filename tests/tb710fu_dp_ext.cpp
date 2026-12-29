@@ -1803,6 +1803,31 @@ static void testFittedDesktop() {
         assert(out[x + 4] == out[x + 8]);
         assert(out[x + 4] == (x < 2 ? 0xffff0088u : 0xff88ff00u));
     }
+    // All half bit patterns, unaligned source and a final row with no padding.
+    // Check 1:1, 2:1 and nonintegral scaling against an independent scalar oracle.
+    constexpr unsigned side = 256u, pitch = side * 8u + 3u;
+    const Tb710fuDpImage raw = {side, side, pitch, side * pitch - 3u};
+    std::vector<uint8_t> data(raw.length + 1u, 0xadu);
+    for (uint32_t x = 0; x < 32768; ++x) table[x] = uint8_t((x * 29u + 3u) >> 3);
+    for (uint32_t j = 0; j < side * side; ++j) {
+        uint16_t v[] = {uint16_t(j), uint16_t(~j), uint16_t(j ^ 0x7c00u), uint16_t(j * 5u)};
+        memcpy(data.data() + 1u + (j / side) * pitch + (j % side) * 8u, v, sizeof(v));
+    }
+    for (const unsigned n : {256u, 512u, 385u, 193u}) {
+        std::vector<uint32_t> pixels((n + 1u) * n, 0xbad0c0deu);
+        Tb710fuDpImage to{n, n, (n + 1u) * 4u, (pixels.size() - 1u) * 4u};
+        assert(tb710fuDpFitImage(pixels.data(), to, data.data() + 1u, raw, table));
+        for (unsigned y = 0; y < n; ++y) {
+            const auto sy = (2u * y + 1u) * side / (2u * n);
+            for (unsigned x = 0; x < n; ++x) {
+                const unsigned j = sy * side + (2u * x + 1u) * side / (2u * n);
+                auto code = [&table](uint16_t c) -> uint32_t { return c < 32768u ? table[c] : 0u; };
+                const auto expected = 0xff000000u | code(j) << 16 | code(~j) << 8 | code(j ^ 0x7c00u);
+                assert(pixels[y * (n + 1u) + x] == expected);
+            }
+            assert(pixels[y * (n + 1u) + n] == 0xbad0c0deu);
+        }
+    }
     auto shortFrame = fp;
     --shortFrame.length;
     assert(!tb710fuDpFitImage(out.data(), box, rgba, shortFrame, table));
