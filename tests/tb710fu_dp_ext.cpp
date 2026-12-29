@@ -1892,6 +1892,34 @@ static void testFittedDesktop() {
             }
         }
     }
+    // Independent centre sampling over 3:2 and 4:3 active rectangles. Each
+    // row has guard words. Include odd pillarboxing and a short last row.
+    for (const unsigned srcW : {2u, 3u, 12u, 1920u, 2560u}) {
+        const unsigned w = srcW % 3u ? srcW * 3u / 2u : srcW * 4u / 3u;
+        for (const unsigned pad : {0u, 3u}) {
+            constexpr unsigned srcH = 6;
+            const unsigned h = srcH * w / srcW;
+            const unsigned dw = w + pad, stride = dw + 1;
+            const Tb710fuDpImage source{srcW, srcH, srcW * 4u, uint64_t(srcW) * srcH * 4u};
+            const Tb710fuDpImage target{dw, h, stride * 4u, uint64_t(stride * h - 1u) * 4u};
+            std::vector<uint32_t> guarded(stride * h, 0xdeadc0deu);
+            if (dw > 3840u) {
+                assert(!tb710fuDpFitImage(guarded.data(), target, in.data(), source, nullptr));
+                for (auto pixel : guarded) assert(pixel == 0xdeadc0deu);
+                continue;
+            }
+            assert(tb710fuDpFitImage(guarded.data(), target, in.data(), source, nullptr));
+            for (unsigned y = 0; y < h; ++y) {
+                const unsigned sy = (2u * y + 1u) * srcH / (2u * h);
+                for (unsigned x = 0; x < dw; ++x) {
+                    const unsigned dx = x - pad / 2u;
+                    const unsigned sx = dx < w ? (2u * dx + 1u) * srcW / (2u * w) : 0u;
+                    assert(guarded[y * stride + x] == (dx < w ? in[sy * srcW + sx] : 0xff000000u));
+                }
+                assert(guarded[y * stride + dw] == 0xdeadc0deu);
+            }
+        }
+    }
     uint8_t table[32768] = {};
     table[1] = 0xff; table[2] = 0x88;
     const uint16_t rgba[] = {1, 0x8000, 2, 1, 2, 1, 0, 1};
@@ -1913,7 +1941,7 @@ static void testFittedDesktop() {
         uint16_t v[] = {uint16_t(j), uint16_t(~j), uint16_t(j ^ 0x7c00u), uint16_t(j * 5u)};
         memcpy(data.data() + 1u + (j / side) * pitch + (j % side) * 8u, v, sizeof(v));
     }
-    for (const unsigned n : {256u, 512u, 385u, 193u}) {
+    for (const unsigned n : {256u, 512u, 384u, 385u, 193u}) {
         std::vector<uint32_t> pixels((n + 1u) * n, 0xbad0c0deu);
         Tb710fuDpImage to{n, n, (n + 1u) * 4u, (pixels.size() - 1u) * 4u};
         assert(tb710fuDpFitImage(pixels.data(), to, data.data() + 1u, raw, table));
@@ -1927,6 +1955,22 @@ static void testFittedDesktop() {
             }
             assert(pixels[y * (n + 1u) + n] == 0xbad0c0deu);
         }
+    }
+    // Force the 3 -> 4 path on unaligned RGhA with odd top/bottom margins.
+    const Tb710fuDpImage wide{255u, 3u, pitch, 2u * pitch + 255u * 8u};
+    const Tb710fuDpImage framed{340u, 7u, 341u * 4u, (341u * 7u - 1u) * 4u};
+    std::vector<uint32_t> fit(341u * 7u, 0xbad0c0deu);
+    assert(tb710fuDpFitImage(fit.data(), framed, data.data() + 1u, wide, table));
+    for (unsigned y = 0; y < 7; ++y) {
+        for (unsigned x = 0; x < 340; ++x) {
+            uint32_t expected = 0xff000000u;
+            if (y >= 1 && y <= 4) {
+                const auto j = (2 * (y - 1) + 1) * 3 / 8 * side + (2 * x + 1) * 255 / 680;
+                expected |= uint32_t(table[j]) << 16 | table[j ^ 0x7c00u];
+            }
+            assert(fit[y * 341u + x] == expected);
+        }
+        assert(fit[y * 341u + 340u] == 0xbad0c0deu);
     }
     auto shortFrame = fp;
     --shortFrame.length;

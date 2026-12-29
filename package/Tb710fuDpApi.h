@@ -225,6 +225,21 @@ static inline bool tb710fuDpFitImage(void *dst, Tb710fuDpImage out, const void *
             for (uint32_t x = 0; x < w; ++x) row[left + x] = readPixel(line + bpp * x);
             continue;
         }
+        // Pixel-centre expansion: 2 -> 3 reads [0,1,1] and 3 -> 4 reads
+        // [0,1,1,2]. Cover QHD/UHD and HD/QHD without re-reading a half pixel.
+        if (2u * w == 3u * in.width || 3u * w == 4u * in.width) {
+            const bool thirds = 3u * w == 4u * in.width;
+            auto *d = row + left;
+            for (uint32_t x = 0; x < in.width; x += thirds ? 3u : 2u) {
+                const auto *p = line + bpp * x;
+                *d++ = readPixel(p);
+                const auto middle = readPixel(p + bpp);
+                *d++ = middle;
+                *d++ = middle;
+                if (thirds) *d++ = readPixel(p + 2u * bpp);
+            }
+            continue;
+        }
         uint32_t sx = first, rem = in.width % denom;
         for (uint32_t x = 0; x < w; ++x) {
             row[left + x] = readPixel(line + sx * bpp);
