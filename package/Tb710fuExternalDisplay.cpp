@@ -1049,16 +1049,16 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     bool presentSwapRequestLocked(const OriginalLegacySwapRequest *request) {
-        auto *bytes = reinterpret_cast<const uint8_t *>(request);
+        auto *requestBytes = reinterpret_cast<const uint8_t *>(request);
         uint32_t updated = 0u, disabled = 0u, bgColor = 0u;
-        memcpy(&updated, bytes + kRequestMasks + 0, 4);
-        memcpy(&disabled, bytes + kRequestMasks + 4, 4);
-        memcpy(&bgColor, bytes + kRequestMasks + 8, 4);
+        memcpy(&updated, requestBytes + kRequestMasks + 0, 4);
+        memcpy(&disabled, requestBytes + kRequestMasks + 4, 4);
+        memcpy(&bgColor, requestBytes + kRequestMasks + 8, 4);
 
         const bool isBlank = native_legacy_blank_state(updated, disabled, bgColor) != 0;
         const bool isBgOnly = extBackgroundOnlyState(updated, disabled, bgColor);
         OSObject *surface = nullptr;
-        memcpy(&surface, bytes + kRequestSurfaces, sizeof(surface));
+        memcpy(&surface, requestBytes + kRequestSurfaces, sizeof(surface));
         if (isBlank || isBgOnly || !surface) {
             const uint32_t fillArgb = isBgOnly ? (bgColor | 0xff000000u) : 0xff000000u;
             if (!fillScratchSolidLocked(fillArgb)) return false;
