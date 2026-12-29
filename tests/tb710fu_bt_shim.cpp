@@ -111,7 +111,7 @@ int main() {
     {
         // 2. LE_Set_Event_Mask (0x2001) ensures bit 11 (LE PHY Update Complete) and bit 6 (DLE)
         //    are enabled and masks unsupported BT 5.4 PAwR bit 40.
-        uint8_t evMask[8] = {0xff, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
+        uint8_t evMask[8] = {0x3b, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
         shim.sanitizeStandardCmd(0x2001, evMask, sizeof(evMask));
         assert((evMask[0] & 0x40u) == 0x40u);
         assert((evMask[1] & 0x08u) == 0x08u);
@@ -223,6 +223,122 @@ int main() {
         assert(shim.pullFrame(take) == 1);
         assert(shim.txBuf[2] == 0x20u && shim.leAclPbFixed == 1u);
         shim.consumeForwarded();
+    }
+
+    // LE Data Length Change (DLE) watchdog tests (prevents LE_READY_WAIT_FOR_LENGTH stalls).
+    {
+        shim.reset();
+        // 6. Real 0x3e/0x07 cancels the DLE watchdog and records negotiated octets/times.
+        shim.curTimeNs = 30000000000ull;
+        uint8_t setLen[6] = {0x05, 0x00, 0xfb, 0x00, 0x48, 0x08};
+        shim.sanitizeStandardCmd(0x2022, setLen, sizeof(setLen));
+        const uint8_t realDle[] = {
+            0x04, 0x3e, 0x0b, 0x07,
+            0x05, 0x00,
+            0xfb, 0x00, 0x48, 0x08,
+            0xfb, 0x00, 0x48, 0x08,
+        };
+        for (auto b : realDle) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(!shim.tickPhyTimeouts(35000000000ull));
+        auto *c = shim.findLeConn(0x0005, false);
+        assert(c && c->curTxOctets == 251 && c->curTxTime == 2120 &&
+               c->curRxOctets == 251 && c->curRxTime == 2120);
+    }
+    {
+        shim.reset();
+        // 7. Missing 0x3e/0x07 waits until 2s and H4 frame boundary, then synthesizes exact
+        //    14-byte default (27/328/27/328) LE Data Length Change once.
+        shim.curTimeNs = 40000000000ull;
+        uint8_t setLen[6] = {0x08, 0x00, 0xfb, 0x00, 0x48, 0x08};
+        shim.sanitizeStandardCmd(0x2022, setLen, sizeof(setLen));
+        assert(!shim.tickPhyTimeouts(41500000000ull));
+        shim.rxFramer.pos = 3;
+        assert(!shim.tickPhyTimeouts(42500000000ull));
+        shim.rxFramer.pos = 0;
+        assert(shim.tickPhyTimeouts(42500000000ull));
+        assert(shim.rxLen == 14u);
+        uint8_t syn[14] = {};
+        for (size_t i = 0; i < 14u; ++i) syn[i] = shim.rxBuf[(shim.rxHead + i) % sizeof(shim.rxBuf)];
+        assert(syn[0] == 0x04 && syn[1] == 0x3e && syn[2] == 0x0b && syn[3] == 0x07 &&
+               syn[4] == 0x08 && syn[5] == 0x00 &&
+               syn[6] == 27 && syn[7] == 0 && syn[8] == 0x48 && syn[9] == 0x01 &&
+               syn[10] == 27 && syn[11] == 0 && syn[12] == 0x48 && syn[13] == 0x01);
+        assert(!shim.tickPhyTimeouts(45000000000ull));
+    }
+    {
+        shim.reset();
+        // 8. Non-zero CC for 0x2022 cancels pending DLE watchdog.
+        shim.curTimeNs = 50000000000ull;
+        uint8_t setLen[6] = {0x09, 0x00, 0xfb, 0x00, 0x48, 0x08};
+        shim.sanitizeStandardCmd(0x2022, setLen, sizeof(setLen));
+        const uint8_t ccErr[] = {0x04, 0x0e, 0x06, 0x01, 0x22, 0x20, 0x12, 0x09, 0x00};
+        for (auto b : ccErr) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(!shim.tickPhyTimeouts(55000000000ull));
+    }
+    {
+        shim.reset();
+        // 9. Disconnection Complete (0x05) cancels pending DLE watchdog.
+        shim.curTimeNs = 60000000000ull;
+        uint8_t setLen[6] = {0x0a, 0x00, 0xfb, 0x00, 0x48, 0x08};
+        shim.sanitizeStandardCmd(0x2022, setLen, sizeof(setLen));
+        const uint8_t disc[] = {0x04, 0x05, 0x04, 0x00, 0x0a, 0x00, 0x16};
+        for (auto b : disc) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(!shim.tickPhyTimeouts(65000000000ull));
+    }
+    {
+        shim.reset();
+        // 10. Peer advertising DLE (f0=0x3d) with NO 0x2022 command arms the 2s DLE watchdog
+        //     from LE Read Remote Features Complete (0x3e/0x04).
+        shim.curTimeNs = 70000000000ull;
+        const uint8_t remFeatDle[] = {
+            0x04, 0x3e, 0x0c, 0x04, 0x00, 0x0b, 0x00,
+            0x3d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        for (auto b : remFeatDle) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(!shim.tickPhyTimeouts(71500000000ull));
+        shim.rxFramer.pos = 1;
+        assert(!shim.tickPhyTimeouts(72500000000ull));
+        shim.rxFramer.pos = 0;
+        assert(shim.tickPhyTimeouts(72500000000ull));
+        assert(shim.rxLen == 14u);
+        uint8_t syn[14] = {};
+        for (size_t i = 0; i < 14u; ++i) syn[i] = shim.rxBuf[(shim.rxHead + i) % sizeof(shim.rxBuf)];
+        assert(syn[0] == 0x04 && syn[1] == 0x3e && syn[2] == 0x0b && syn[3] == 0x07 &&
+               syn[4] == 0x0b && syn[5] == 0x00 &&
+               syn[6] == 27 && syn[7] == 0 && syn[8] == 0x48 && syn[9] == 0x01 &&
+               syn[10] == 27 && syn[11] == 0 && syn[12] == 0x48 && syn[13] == 0x01);
+        for (auto b : remFeatDle) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(!shim.tickPhyTimeouts(76000000000ull));
+        assert(shim.rxLen == 14u && shim.deferredRxLen == 0);
+    }
+    {
+        shim.reset();
+        // 11. Peer NOT advertising DLE (f0=0x01) does NOT arm the DLE watchdog.
+        shim.curTimeNs = 80000000000ull;
+        const uint8_t remFeatNoDle[] = {
+            0x04, 0x3e, 0x0c, 0x04, 0x00, 0x0c, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        for (auto b : remFeatNoDle) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(!shim.tickPhyTimeouts(85000000000ull));
+    }
+    {
+        shim.reset();
+        // 12. Real 0x3e/0x07 arriving BEFORE 0x3e/0x04 sets readySeen so 0x3e/0x04 does NOT arm it.
+        shim.curTimeNs = 90000000000ull;
+        const uint8_t realDle[] = {
+            0x04, 0x3e, 0x0b, 0x07,
+            0x0d, 0x00,
+            0xfb, 0x00, 0x48, 0x08,
+            0xfb, 0x00, 0x48, 0x08,
+        };
+        for (auto b : realDle) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        const uint8_t remFeatDle[] = {
+            0x04, 0x3e, 0x0c, 0x04, 0x00, 0x0d, 0x00,
+            0x3d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        for (auto b : remFeatDle) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(!shim.tickPhyTimeouts(95000000000ull));
     }
     puts("BT shim PASS");
 }
