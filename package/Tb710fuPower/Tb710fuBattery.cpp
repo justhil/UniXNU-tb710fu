@@ -545,6 +545,10 @@ class Tb710fuBattery : public IOPMPowerSource {
         // A diagnostic, not a persistent power-source setting. Keeping it
         // out of the PS dictionary lets a later missing GET retire the key.
         optionalReading("ChargeControlLimit", s.ctrl_limit_ua >= 1000 ? s.ctrl_limit_ua / 1000 : -1);
+        setProperty("Tb710fuUsbSession", (uint64_t)bm.usb_session, 32);
+        setProperty("Tb710fuUsbLimitSets", (uint64_t)bm.limit_sets, 32);
+        setProperty("Tb710fuUsbLimitTries", (uint64_t)bm.limit_tries, 32);
+        setProperty("Tb710fuUsbLimitResult", (uint64_t)(uint32_t)bm.limit_result, 32);
         publishBatteryData(s);
         OSDictionary *adapter = OSDictionary::withCapacity(5);
         if (adapter) {
