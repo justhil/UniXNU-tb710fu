@@ -34,7 +34,7 @@
 /* ---- Minimal XNU/IOKit/Sysctl host stubs + fake MMIO fabric -------------- */
 
 struct sysctl_oid_list { int dummy; };
-struct sysctl_req { void *newptr; };
+struct sysctl_req { void *newptr; void (*onCopy)() = nullptr; };
 struct sysctl_oid {
     struct sysctl_oid_list *oid_parent;
     int oid_number;
@@ -65,6 +65,7 @@ enum {
 static void sysctl_register_oid(struct sysctl_oid *) {}
 static int sysctl_handle_string(struct sysctl_oid *, void *, size_t, struct sysctl_req *) { return 0; }
 static int sysctl_handle_int(struct sysctl_oid *, void *value, int, struct sysctl_req *req) {
+    if (req->onCopy) req->onCopy();
     if (req->newptr) std::memcpy(value, req->newptr, sizeof(int));
     return 0;
 }
@@ -103,7 +104,7 @@ static uint32_t &mmio32(uint64_t pa) {
 namespace Wire {
 constexpr uint64_t dp = 0x0af54000ull, intf = 0x0ae35000ull;
 struct Stimulus {
-    bool enabled, noEvent, noReady, fail205, stuckEvent, train;
+    bool enabled, noEvent, noReady, fail205, stuckEvent, train, stalledFlush;
     bool loseConfig, freezePattern, failFirstPattern, stuckLinkClock, droppedLive, clockedReset;
     unsigned clockedPulses, badPattern, idleUs, lastState, patterns;
     unsigned frameUs, delayUs, videoUs, pulses, resets, lastCtrl, fifo, reads205;
@@ -278,7 +279,8 @@ void IODelay(unsigned int us) {
         }
         /* Emulate SM8650 DPU CTL_4 flush auto-clear and CTL_SW_RESET self-clear on live VSync */
         const uint64_t ctl4 = 0x0ae01000ULL + 0x19000u;
-        if (mmio32(ctl4 + 0x018u) != 0u && (mmio32(0x0ae01000ULL + 0x34000u + 0x000u) & 1u)) {
+        if (!Wire::bus.stalledFlush && mmio32(ctl4 + 0x018u) != 0u &&
+            (mmio32(0x0ae01000ULL + 0x34000u + 0x000u) & 1u)) {
             mmio32(ctl4 + 0x018u) = 0u;
         }
         if (mmio32(ctl4 + 0x030u) & 1u) {
@@ -520,14 +522,20 @@ static void testDpScanout() {
 
     /* 1b. CEA VIC 16 1080p60 (hFp=88, vFp=4) widebus timing math */
     const Tb710fuDpTiming m1080 = {148500u, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 1, 0};
+    // Start with a dirty SSPP, not just a zeroed power-on image. Exclusion,
+    // decimation and multirect are three separate controls (Linux dpu_hw_sspp).
+    const uint64_t dma4 = 0x0ae01000ULL + 0x2c000u;
+    for (unsigned off : {0x040u, 0x0b4u, 0x170u}) mmio32(dma4 + off) = 1u;
     assert(DpScanout::start(m1080, 0x18000000u, 1920u * 4u, false));
+    assert(mmio32(dma4 + 0x040u) == 0u);
+    assert(mmio32(dma4 + 0x170u) == 0u);
+    assert(mmio32(dma4 + 0x0b4u) == 0u);
     assert(mmio32(intf0 + 0x01cu) == 0x0000b08cu);
     assert(mmio32(intf0 + 0x024u) == 0x0012d09fu);
     assert(mmio32(intf0 + 0x03cu) == 0x041f0060u);
 
     /* Verify DMA4 copied ABL-tuned SM8650 QoS/LUT/CLK registers from VIG0, keeps CDP prefetch OFF,
      * clears UBWC_STATIC_CTRL (0x44), and programs PE_OVERRIDE SW_PIX_EXT_*_REQ = sliceSize */
-    const uint64_t dma4 = 0x0ae01000ULL + 0x2c000u;
     assert(mmio32(dma4 + 0x014u) == 0x18000000u);
     assert(mmio32(dma4 + 0x03cu) == 0u);
     assert(mmio32(dma4 + 0x044u) == 0u);
@@ -910,6 +918,122 @@ static void initStreamTest() {
     assert(DpPhy::configureLink(5400, 2, false));
     Wire::bus.enabled = true;
     Wire::bus.frameUs = 16000;
+}
+
+// Exercise the actual native start, pipe selection, submit, latch and teardown.
+// Expected register addresses below are independent of DpScanout constants.
+static void testDockFetch() {
+    constexpr uint64_t mdp = 0x0ae01000ull, ctl = mdp + 0x19000, panel = mdp + 0x15000;
+    constexpr uint64_t dma2 = mdp + 0x28000, dma4 = mdp + 0x2c000;
+    constexpr uint64_t lm = mdp + 0x48310, intf = mdp + 0x34180;
+    auto selectPipe = [](int n) {
+        sysctl_req req{&n};
+        return DpCtrl::dpPipeSysctl(nullptr, nullptr, 0, &req);
+    };
+    auto &d = DpCtrl::gDp;
+    auto &s = DpScanout::gScanout;
+    const auto m = DpCtrl::makeCeaMode(16);
+    auto start = [&]() { return tb710fu_dp_dpu_start(&m, 0x2c000000u, 7680u, true); };
+    auto flip = [](bool blank = false) {
+        return tb710fu_dp_dpu_flip(blank ? 0u : 0x22000000u, 7680u, 1920u, 1080u, blank);
+    };
+    initStreamTest();
+    Wire::bus.train = true;
+    d.forceMode = 11;
+    d.isBranchConverter = true;
+    for (unsigned off : {0x40u, 0xb4u, 0x170u}) mmio32(dma2 + off) = 3u;
+    mmio32(dma4 + 0x14) = 0x55aa55aau;
+    assert(start());
+    const auto seq = d.streamAttempt, trains = d.trainingAttempts;
+    const auto pulse = Wire::bus.pulses, resets = Wire::bus.resets;
+    assert(mmio32(ctl + 0xfc) == 4 && mmio32(ctl + 0x80) == 2 && !mmio32(ctl + 0xc8));
+    assert(mmio32(dma4 + 0x14) == 0x55aa55aau && mmio32(dma2 + 0x14) == 0x2c000000u);
+    assert(!mmio32(dma2 + 0x40) && !mmio32(dma2 + 0xb4) && !mmio32(dma2 + 0x170));
+    assert(mmio32(lm) == 0x80000101u && mmio32(intf) == 0x81000101u);
+    auto p = DpScanout::pixelDiag();
+    assert(p.pipe == 2 && !p.valid && p.beforeExcl == 3 && p.beforeMulti == 3);
+    mmio32(lm + 4) = 0x81234567; mmio32(intf + 4) = 0;
+    mmio32(lm) |= 0x200;
+    p = DpScanout::pixelDiag();
+    assert(p.valid == 1 && p.lm == 0x81234567);
+    mmio32(intf) |= 0x200;
+    p = DpScanout::pixelDiag();
+    assert(p.valid == 3 && !p.intf); // zero is a valid signature
+    assert(selectPipe(3) == 22 && !selectPipe(4));
+    assert(!tb710fu_dp_dpu_flip(0, 7680, 1920, 1080, false));
+    assert(flip(true) && s.pipe.id == 2 && s.requestedPipe == 4);
+    assert(!DpScanout::pixelDiag().valid && (mmio32(ctl + 0x18) & (1u << 24)));
+    IODelay(1000);
+    assert(flip());
+    assert(mmio32(dma4 + 0x14) == 0x22000000 && !(mmio32(dma4 + 0x30) & (1u << 22)));
+    assert(mmio32(ctl + 0xfc) == 16 && !mmio32(ctl + 0x80) && mmio32(ctl + 0xc8) == 2);
+    assert(mmio32(ctl + 0x18) == ((1u<<24) | (1u<<13) | (1u<<10) | (1u<<17)));
+    mmio32(ctl + 0x18) = 1u << 24; // old pipe pending; pin old and new IOVAs
+    assert(tb710fu_dp_dpu_flush_pending());
+    IODelay(1000);
+    assert(!tb710fu_dp_dpu_flush_pending());
+    assert(!selectPipe(2));
+    // Another active controller grabs rect1 between request and flip, even
+    // though its FETCH mask doesn't yet include DMA2. Never write that pipe.
+    mmio32(panel + 0x70) = 2u << 16;
+    mmio32(dma2 + 0x14) = 0xdeadbeef;
+    assert(flip() && s.pipe.id == 4 && s.requestedPipe == 4);
+    assert(mmio32(dma2 + 0x14) == 0xdeadbeef && selectPipe(2) == 16);
+    mmio32(panel + 0x70) = 0;
+    IODelay(1000);
+    assert(!selectPipe(2) && flip());
+    assert(mmio32(dma2 + 0x14) == 0x22000000 && mmio32(ctl + 0x80) == 2 && !mmio32(ctl + 0xc8));
+    uint32_t hw[6] = {};
+    DpScanout::readHwDiag(hw);
+    assert(hw[1] == 4 && hw[4] == 0x22000000 && hw[5] == 0x80000000);
+    assert(d.streamAttempt == seq && d.trainingAttempts == trains && !d.workPending && !d.retrainReq);
+    assert(Wire::bus.pulses == pulse && Wire::bus.resets == resets && d.stage == 5);
+    IODelay(1000);
+    assert(!selectPipe(4) && tb710fu_dp_dpu_stop());
+    assert(!mmio32(lm) && !mmio32(intf) && !s.requestedPipe && selectPipe(2) == 16);
+    assert(!DpScanout::pixelDiag().valid && !mmio32(ctl + 0x80) && !mmio32(ctl + 0xc8));
+    assert(DpCtrl::finishDisconnectHardwareLocked());
+
+    initStreamTest();
+    Wire::bus.train = true;
+    d.isBranchConverter = true;
+    mmio32(panel + 0xfc) |= 4;
+    mmio32(dma2 + 0x40) = 1;
+    assert(start() && s.pipe.id == 4 && mmio32(dma2 + 0x40) == 1);
+    assert(selectPipe(2) == 16 && DpCtrl::finishDisconnectHardwareLocked());
+
+    // An independent writeback-only CTL may own the dock pipe without INTF.
+    initStreamTest();
+    Wire::bus.train = true;
+    d.isBranchConverter = true;
+    constexpr auto wb = panel + 0x1000;
+    mmio32(wb + 0xf0) = 1;
+    mmio32(wb + 0xfc) = 4;
+    mmio32(dma2 + 0x170) = 3;
+    const auto hd = DpCtrl::makeCeaMode(4);
+    assert(tb710fu_dp_dpu_start(&hd, 0x2c000000u, 5120u, true));
+    assert(s.dock && s.pipe.id == 4 && mmio32(dma2 + 0x170) == 3 && selectPipe(2) == 16);
+    mmio32(wb + 0xf0) = 0;
+    mmio32(ctl + 0xec) = 1;
+    assert(selectPipe(2) == 16);
+    mmio32(ctl + 0xec) = 0;
+    int n = 2;
+    sysctl_req stale{&n, [] { ++DpCtrl::gDp.streamAttempt; }};
+    assert(DpCtrl::dpPipeSysctl(nullptr, nullptr, 0, &stale) == 16 && s.requestedPipe == 4);
+    assert(!selectPipe(2));
+    assert(tb710fu_dp_dpu_flip(0x22000000u, 5120u, 1280u, 720u, false) && s.pipe.id == 2);
+    Wire::bus.stalledFlush = true;
+    assert(!tb710fu_dp_dpu_stop() && DpScanout::isActive() && DpPhy::gPhy.pixelClkOn);
+    assert((mmio32(ctl + 0x18) & ((1u << 24) | (1u << 13))) == ((1u << 24) | (1u << 13)));
+    assert(!DpScanout::pixelDiag().valid && selectPipe(4) == 16);
+    Wire::bus.stalledFlush = false;
+    assert(tb710fu_dp_dpu_stop() && !s.requestedPipe && DpCtrl::finishDisconnectHardwareLocked());
+    initStreamTest();
+    Wire::bus.train = true;
+    assert(start() && !s.dock && s.pipe.id == 4 && !mmio32(lm) && !mmio32(intf));
+    assert(selectPipe(2) == 16 && DpCtrl::finishDisconnectHardwareLocked());
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testDockFetch (DMA2/4, guarded flip without retrain, LM/INTF signatures)\n");
 }
 
 // P276MV via the two-lane TMDS dock. 720p values are the v23.10 live
@@ -1296,6 +1420,7 @@ static void testSubmissionAndWork() {
 int main() {
     testDpPhy();
     testDockTiming();
+    testDockFetch();
     testStreamGuards();
     testLinkRetrain();
     testValidatedSwapSource();

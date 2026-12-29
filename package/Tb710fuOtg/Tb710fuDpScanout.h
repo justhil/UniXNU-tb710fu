@@ -5,7 +5,7 @@
  *   Internal 4-pipe panel: CTL_0, LM_0..3 (0x44000..0x47000), PP_0..3 (0x69000..0x6c000),
  *                          INTF_1/2 (0x35000/0x36000), VIG0..3 / DMA0..1.
  *   External DP0:          CTL_4 (0x19000), INTF_0 (0x34000, 1 or 2 px/clk),
- *                          Single-pipe (w <= 2560): SSPP_DMA4 (0x2c000) -> LM_4 (0x48000) -> PP_4 (0x6d000).
+ *                          Single-pipe (w <= 2560): SSPP_DMA2 (dock) or DMA4 -> LM_4 (0x48000) -> PP_4 (0x6d000).
  *                          Dual-pipe   (w >  2560): SSPP_DMA4+DMA5 (0x2c000/0x2e000) -> LM_4+LM_5 (0x48000/0x49000)
  *                                                   -> PP_4+PP_5 (0x6d000/0x6e000) -> MERGE_3D_2 (0x50000) -> INTF_0.
  *
@@ -25,7 +25,8 @@ constexpr uint32_t kDpuBytes = 0x8f000u;
 /* Non-overlapping SM8650 DPU 10.0 block offsets (relative to 0x0ae01000 = MDSS + 0x1000) */
 constexpr uint32_t kSsppVig0  = 0x04000u; /* read-only format/unpack template */
 constexpr uint32_t kSsppDma0  = 0x24000u; /* fallback read-only template */
-constexpr uint32_t kSsppDma4  = 0x2c000u; /* left / single external pipe */
+constexpr uint32_t kSsppDma2  = 0x28000u; /* v23.10 CTA dock pipe, when free */
+constexpr uint32_t kSsppDma4  = 0x2c000u; /* wide/dual left and dock control */
 constexpr uint32_t kSsppDma5  = 0x2e000u; /* right external pipe when w > 2560 */
 constexpr uint32_t kCtl0      = 0x15000u;
 constexpr uint32_t kCtl4      = 0x19000u;
@@ -63,7 +64,9 @@ constexpr uint32_t kSsppSafeLut      = 0x064u;
 constexpr uint32_t kSsppQosCtrl      = 0x06cu;
 constexpr uint32_t kSsppCreqLut0     = 0x074u;
 constexpr uint32_t kSsppCreqLut1     = 0x078u;
-constexpr uint32_t kSsppExclRecCtrl  = 0x0b4u;
+constexpr uint32_t kSsppExclRecCtrl  = 0x040u;
+constexpr uint32_t kSsppDecimation   = 0x0b4u;
+constexpr uint32_t kSsppMultirect    = 0x170u;
 constexpr uint32_t kSsppPixExtC0Lr   = 0x100u;
 constexpr uint32_t kSsppPixExtC0Tb   = 0x104u;
 constexpr uint32_t kSsppPixExtC0Req  = 0x108u;
@@ -120,6 +123,7 @@ constexpr uint32_t kCtlIntfMaster    = 0x134u;
 constexpr uint32_t kCtlTopActive     = 0xf0000000u; /* CTL_ACTIVE_CTL video mode */
 constexpr uint32_t kCtlBorderOut     = 1u << 24;
 constexpr uint32_t kCtlFlushLm4      = 1u << 10;
+constexpr uint32_t kCtlFlushDma2     = 1u << 24;
 constexpr uint32_t kCtlFlushDma4     = 1u << 13;
 constexpr uint32_t kCtlFlushDma5     = 1u << 14;
 constexpr uint32_t kCtlFlushCtl      = 1u << 17;
@@ -128,10 +132,9 @@ constexpr uint32_t kCtlFlushMerge3d  = 1u << 23;
 constexpr uint32_t kCtlFlushPeriph   = 1u << 30;
 constexpr uint32_t kCtlFlushIntf     = 1u << 31;
 
+constexpr uint32_t kFetchBitDma2     = 1u << 2;
 constexpr uint32_t kFetchBitDma4     = 1u << 4;
 constexpr uint32_t kFetchBitDma5     = 1u << 5;
-constexpr uint32_t kLayerBitLm4      = 1u << 4;
-constexpr uint32_t kLayerBitLm5      = 1u << 5;
 constexpr uint32_t kMerge3d2Bit      = 1u << 2;
 
 /* INTF_0 registers (interface clock domain) */
@@ -161,6 +164,14 @@ constexpr uint32_t kIntfMux          = 0x25cu;
 constexpr uint32_t kIntfStatus       = 0x26cu;
 constexpr uint32_t kIntfStatusActive = 1u;
 
+/* SM8650 dpu_hw_ctl: DMA2 and DMA4 use different CTL_LAYER_EXT banks.
+ * The right half of a 4K mode is always DMA5, never a dock route. */
+struct Pipe {
+    uint32_t id, base, fetch, flush, stageReg;
+};
+constexpr Pipe kDma2 = {2u, kSsppDma2, kFetchBitDma2, kCtlFlushDma2, kCtlLayer4Ext2};
+constexpr Pipe kDma4 = {4u, kSsppDma4, kFetchBitDma4, kCtlFlushDma4, kCtlLayer4Ext4};
+
 struct State {
     MmioRegion dpu;
     bool mapped;
@@ -171,6 +182,10 @@ struct State {
     bool ctlResetPending;
     uint8_t stopTimeoutLogged;
     bool dual;
+    bool dock;
+    Pipe pipe;
+    uint32_t requestedPipe; /* only consumed with a real, backed frame */
+    uint32_t prevExcl, prevMulti;
     uint32_t outW;
     uint32_t outH;
     uint32_t curIova;
@@ -185,10 +200,9 @@ struct State {
     uint32_t qosCtrl;
     uint32_t creqLut0;
     uint32_t creqLut1;
-    uint32_t cdpCntl;
     uint32_t clkCtrl;
     uint32_t dmaErrs;
-    uint32_t ownerGuardMask; /* bit0=ctl4, bit1=lm4/5, bit2=dma4/5, bit3=pp4/5 */
+    uint32_t ownerGuardMask; /* bit0=ctl4/intf0, bit1=lm4/5, bit2=dma2/4/5, bit3=pp4/5 */
     uint32_t panelCtlMask;   /* bitmask of CTL_0..5 with active INTF_1/2 */
     volatile uint32_t liveFlips;
     volatile uint32_t inFlip;
@@ -226,31 +240,43 @@ static void readHwDiag(uint32_t out[6]) {
     out[1] = rd(kCtl4 + kCtlFetchPipeAct);
     out[2] = rd(kIntf0 + kIntfFrameCount);
     out[3] = rd(kIntf0 + kIntfLineCount);
-    out[4] = rd(kSsppDma4 + kSsppSrc0Addr);
-    out[5] = rd(kSsppDma4 + kSsppSrcOpMode);
+    out[4] = rd(gScanout.pipe.base + kSsppSrc0Addr);
+    out[5] = rd(gScanout.pipe.base + kSsppSrcOpMode);
 }
 
 static bool flushPending() {
     if (!gScanout.mapped || !isActive()) return false;
-    const uint32_t mask = kCtlFlushDma4 | kCtlFlushLm4 | kCtlFlushCtl |
+    // The IOMFB latch reader runs outside the DP lock. Include both sides
+    // of a dock handoff until hardware has retired the whole transaction.
+    const uint32_t mask = kCtlFlushDma2 | kCtlFlushDma4 | kCtlFlushLm4 | kCtlFlushCtl |
                           (gScanout.dual ? (kCtlFlushDma5 | kCtlFlushLm5) : 0u);
     return (rd(kCtl4 + kCtlFlush) & mask) != 0u;
 }
 
-static uint32_t checkOwnership(bool dual) {
+static uint32_t checkOwnership(bool dual, const Pipe &pipe) {
     uint32_t panelMask = 0u;
     uint32_t busy = 0u;
-    const uint32_t wantFetch = dual ? (kFetchBitDma4 | kFetchBitDma5) : kFetchBitDma4;
+    const uint32_t wantFetch = pipe.fetch | (dual ? kFetchBitDma5 : 0u);
     for (uint32_t c = 0; c < 6u; ++c) {
         const uint32_t base = kCtl0 + c * 0x1000u;
         const uint32_t intfAct = rd(base + kCtlIntfActive);
-        if (!intfAct) continue;
+        const uint32_t wb = rd(base + kCtlWbAct) | rd(base + kCtlCwbAct);
+        if (!intfAct && !wb) continue;
         if (intfAct & 0x06u) panelMask |= (1u << c);
-        if (c == 4u && (intfAct & ~0x01u)) busy |= 1u;
+        if (c == 4u && (wb || (intfAct & ~0x01u))) busy |= 1u;
         if (c != 4u) {
+            if (intfAct & 0x01u) busy |= 1u;
             if (rd(base + kCtlFetchPipeAct) & wantFetch) busy |= 4u;
             if (rd(base + kCtlLayer4) & ~kCtlBorderOut) busy |= 2u;
-            if (rd(base + kCtlLayer4Ext4) & 0x0fu) busy |= 2u;
+            if (rd(base + kCtlLayer4Ext2) || rd(base + kCtlLayer4Ext4)) busy |= 2u;
+            // A solo source owns both rectangles. Reject a stale/missing FETCH
+            // bit if another mixer still stages this pipe (rect0 or rect1).
+            for (unsigned lm = 0; lm < 6; ++lm) {
+                const uint32_t layer = rd(base + pipe.stageReg - 16u + 4u * lm);
+                const uint32_t rectMask = pipe.id == 2u ? 0x000f000fu : 0x00000f0fu;
+                if (layer & rectMask) busy |= 4u;
+                if (dual && (layer & 0xf0f0u)) busy |= 4u;
+            }
             if (dual) {
                 if (rd(base + kCtlLayer5) & ~kCtlBorderOut) busy |= 2u;
                 if (rd(base + kCtlLayer5Ext4) & 0xf0u) busy |= 2u;
@@ -266,6 +292,17 @@ static uint32_t checkOwnership(bool dual) {
     gScanout.panelCtlMask = panelMask;
     gScanout.ownerGuardMask = busy;
     return busy;
+}
+
+static void routeLeft(const Pipe &pipe, bool dual) {
+    wr(kCtl4 + kCtlFetchPipeAct, pipe.fetch | (dual ? kFetchBitDma5 : 0u));
+    wr(kCtl4 + kCtlLayer4Ext2, pipe.id == 2u ? 2u : 0u);
+    wr(kCtl4 + kCtlLayer4Ext4, pipe.id == 4u ? 2u : 0u);
+}
+
+static void captureInherited(const Pipe &pipe) {
+    gScanout.prevExcl = rd(pipe.base + kSsppExclRecCtrl);
+    gScanout.prevMulti = rd(pipe.base + kSsppMultirect);
 }
 
 static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t fullW, uint32_t h,
@@ -293,7 +330,11 @@ static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t 
     wr(sspp + kSsppQosCtrl, gScanout.qosCtrl);
     wr(sspp + kSsppCreqLut0, gScanout.creqLut0);
     wr(sspp + kSsppCreqLut1, gScanout.creqLut1);
+    // This source occupies one rectangle, including on each half of a split
+    // mode. A CTL reset does not establish SSPP_RECT_SOLO for a reused pipe.
     wr(sspp + kSsppExclRecCtrl, 0u);
+    wr(sspp + kSsppDecimation, 0u);
+    wr(sspp + kSsppMultirect, 0u);
     /* Required whenever OP_PE_OVERRIDE (bit 31) is set; cold-reset DMA4/5 has REQ=0. */
     wr(sspp + kSsppPixExtC0Lr, 0u);
     wr(sspp + kSsppPixExtC0Tb, 0u);
@@ -304,17 +345,66 @@ static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t 
     wr(sspp + kSsppPixExtC3Lr, 0u);
     wr(sspp + kSsppPixExtC3Tb, 0u);
     wr(sspp + kSsppPixExtC3Req, sliceSize);
-    /* Keep CDP speculative prefetch disabled (0u) on linear external DMA4/DMA5 pipes. */
+    /* Keep CDP speculative prefetch disabled on linear external pipes. */
     wr(sspp + kSsppCdpCntl, 0u);
     wr(sspp + kSsppErrStatus, 1u << 31);
     wr(sspp + kSsppFp16Csc, 0u);
-    wr(sspp + kSsppUcscCtrl, 0u);
+    if (sspp != kSsppDma2) wr(sspp + kSsppUcscCtrl, 0u);
     wr(sspp + kSsppClkCtrl, gScanout.clkCtrl);
     wr(sspp + kSsppSrcOpMode, gScanout.opModeBase);
 }
 
+// Linux dpu_hw_{lm,intf,util}: free-running single-frame signatures, input
+// 0 at LM and input 1 at the encoder. STATUS, not a nonzero CRC, marks data.
+constexpr uint32_t kLmMisr = kLm4 + 0x310u;
+constexpr uint32_t kIntfMisr = kIntf0 + 0x180u;
+constexpr uint32_t kMisrClear = 1u << 10;
+constexpr uint32_t kMisrEnable = 1u << 8;
+constexpr uint32_t kMisrStatus = 1u << 9;
+
+static void armSignatures() {
+    constexpr uint32_t freeRun = (1u << 31) | kMisrEnable | 1u;
+    wr(kLmMisr, kMisrClear);
+    wr(kIntfMisr, kMisrClear);
+    wr(kLmMisr, freeRun);
+    wr(kIntfMisr, freeRun | (1u << 24));
+}
+
+struct PixelDiag {
+    uint32_t pipe, request, beforeExcl, beforeMulti, format, stride;
+    uint32_t fetch, ext2, ext4, mux, frame, valid, lm, intf;
+};
+
+// Caller holds gDp.lock and checks pixel0_clk; never touch a detached block.
+static PixelDiag pixelDiag() {
+    PixelDiag p = {};
+    if (!gScanout.mapped || !isActive() || isStopping() || !gScanout.dock) return p;
+    p.pipe = gScanout.pipe.id;
+    p.request = gScanout.requestedPipe;
+    p.beforeExcl = gScanout.prevExcl;
+    p.beforeMulti = gScanout.prevMulti;
+    p.format = rd(gScanout.pipe.base + kSsppSrcFormat);
+    p.stride = rd(gScanout.pipe.base + kSsppSrcYstride0);
+    p.fetch = rd(kCtl4 + kCtlFetchPipeAct);
+    p.ext2 = rd(kCtl4 + kCtlLayer4Ext2);
+    p.ext4 = rd(kCtl4 + kCtlLayer4Ext4);
+    p.mux = rd(kIntf0 + kIntfMux);
+    p.frame = frameCount();
+    const uint32_t ready = kMisrEnable | kMisrStatus;
+    if ((rd(kLmMisr) & ready) == ready) {
+        p.lm = rd(kLmMisr + 4u);
+        p.valid |= 1u;
+    }
+    if ((rd(kIntfMisr) & ready) == ready) {
+        p.intf = rd(kIntfMisr + 4u);
+        p.valid |= 2u;
+    }
+    if (p.frame != frameCount() || flushPending()) p.valid = 0u;
+    return p;
+}
+
 /* Two-stage DPU teardown (adapted from UniXNU-sheng PR #335):
- *   Stage 1 (with pixel0_clk & INTF_0 still running): detach DMA4/5 and LM4/5
+ *   Stage 1 (with pixel0_clk & INTF_0 still running): detach the source pipes and LM4/5
  *     while keeping CTL_INTF_ACTIVE / CTL_INTF_MASTER intact so the next VSync
  *     latches an empty mixer and clears CTL_FLUSH.
  *   Stage 2: stop INTF_0, wait for INTF_STATUS idle, assert CTL_SW_RESET (0x30)
@@ -342,6 +432,10 @@ static bool stop() {
         gScanout.ctlResetPending = false;
         gScanout.stopTimeoutLogged = 0u;
 
+        if (gScanout.dock) {
+            wr(kLmMisr, 0u);
+            wr(kIntfMisr, 0u);
+        }
         wr(kCtl4 + kCtlLayer4, 0u);
         wr(kCtl4 + kCtlLayer5, 0u);
         wr(kCtl4 + kCtlLayer4Ext, 0u);
@@ -355,7 +449,11 @@ static bool stop() {
         wr(kCtl4 + kCtlFetchPipeAct, 0u);
 
         if (rd(kIntf0 + kIntfTimingEn) & 1u) {
-            const uint32_t detachFlush = kCtlFlushDma4 | kCtlFlushLm4 | kCtlFlushCtl |
+            // A disconnect may overlap a pending source handoff. Do not
+            // drop the previous pipe's outstanding flush when detaching.
+            const uint32_t retiring = gScanout.dock ?
+                rd(kCtl4 + kCtlFlush) & (kCtlFlushDma2 | kCtlFlushDma4) : 0u;
+            const uint32_t detachFlush = retiring | gScanout.pipe.flush | kCtlFlushLm4 | kCtlFlushCtl |
                                          (gScanout.dual ? (kCtlFlushDma5 | kCtlFlushLm5) : 0u);
             wr(kCtl4 + kCtlFlush, detachFlush);
         } else {
@@ -429,8 +527,8 @@ static bool stop() {
     wr(kCtl4 + kCtlFlush, kCtlFlushCtl | kCtlFlushIntf | kCtlFlushPeriph |
                           (gScanout.dual ? kCtlFlushMerge3d : 0u));
     wr(kCtl4 + kCtlStart, 1u);
-    wr(kSsppDma4 + kSsppFp16Csc, 0u);
-    wr(kSsppDma4 + kSsppUcscCtrl, 0u);
+    wr(gScanout.pipe.base + kSsppFp16Csc, 0u);
+    if (gScanout.pipe.id == 4u) wr(kSsppDma4 + kSsppUcscCtrl, 0u);
     if (gScanout.dual) {
         wr(kSsppDma5 + kSsppFp16Csc, 0u);
         wr(kSsppDma5 + kSsppUcscCtrl, 0u);
@@ -438,6 +536,8 @@ static bool stop() {
     wr(kIntf0 + kIntfMux, 0x000f000fu); /* unbind INTF_0 */
 
     gScanout.dual = false;
+    gScanout.dock = false;
+    gScanout.requestedPipe = 0u;
     gScanout.curIova = 0u;
     gScanout.safeIova = 0u;
     gScanout.curStride = 0u;
@@ -486,14 +586,18 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
         return false;
     }
 
-    const uint32_t busy = checkOwnership(dual);
+    // The single-pixel CTA path is restricted by singlePixelDock() in DP.
+    // Prefer the v23.10 fetch path, never borrow it from the internal panel.
+    const bool dock = singlePixel && !dual;
+    const Pipe &pipe = dock && !checkOwnership(false, kDma2) ? kDma2 : kDma4;
+    const uint32_t busy = checkOwnership(dual, pipe);
     if (busy != 0u) {
         printf("TB710FU DP Scanout: ABORT DPU collision guard=0x%x panelCtl=0x%x dual=%d\n",
                busy, gScanout.panelCtlMask, dual ? 1 : 0);
         return false;
     }
 
-    /* Always program explicit linear BGRA8888 format/unpack on DMA4/DMA5 (VIG0 may be
+    /* Always program explicit linear BGRA8888 format/unpack (VIG0 may be
      * actively scanning UBWC4 with swapped R/B unpack pattern); inherit only ABL-tuned
      * SM8650 QoS/LUT/CDP/CLK defaults from VIG0. */
     const uint32_t tmpl = (rd(kSsppVig0 + kSsppSrcFormat) != 0u) ? kSsppVig0 : kSsppDma0;
@@ -508,7 +612,6 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     gScanout.qosCtrl    = rd(kSsppVig0 + kSsppQosCtrl);
     gScanout.creqLut0   = rd(kSsppVig0 + kSsppCreqLut0);
     gScanout.creqLut1   = rd(kSsppVig0 + kSsppCreqLut1);
-    gScanout.cdpCntl    = 0u;
     gScanout.clkCtrl    = rd(kSsppVig0 + kSsppClkCtrl);
 
     gScanout.safeIova = iova;
@@ -520,8 +623,12 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     wr(kIntf0 + kIntfTimingEn, 0u);
     IODelay(1000);
 
-    /* 1. Program SSPP_DMA4 (and SSPP_DMA5 if dual-LM > 2560px) */
-    programPipe(kSsppDma4, 0u, sliceW, w, h, effIova, effStride, useBlack);
+    /* 1. Program the selected left pipe (and DMA5 for dual-LM). */
+    gScanout.pipe = pipe;
+    gScanout.dock = dock;
+    gScanout.requestedPipe = pipe.id;
+    if (dock) captureInherited(pipe);
+    programPipe(pipe.base, 0u, sliceW, w, h, effIova, effStride, useBlack);
     if (dual) {
         programPipe(kSsppDma5, sliceW, w - sliceW, w, h, effIova, effStride, useBlack);
     }
@@ -576,7 +683,6 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     wr(kIntf0 + kIntfActDataHctl, 0u);
 
     /* 5. Program CTL_4 active path & flush (exact SM8650 DPU 10.0 register set) */
-    const uint32_t fetchMask = dual ? (kFetchBitDma4 | kFetchBitDma5) : kFetchBitDma4;
     wr(kCtl4 + kCtlTop, kCtlTopActive);
     wr(kCtl4 + kCtlDscAct, 0u);
     wr(kCtl4 + kCtlWbAct, 0u);
@@ -584,13 +690,11 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     wr(kCtl4 + kCtlMerge3dAct, dual ? kMerge3d2Bit : 0u);
     wr(kCtl4 + kCtlIntfActive, 1u);
     wr(kCtl4 + kCtlIntfMaster, 1u);
-    wr(kCtl4 + kCtlFetchPipeAct, fetchMask);
+    routeLeft(pipe, dual);
 
     wr(kCtl4 + kCtlLayer4, kCtlBorderOut);
     wr(kCtl4 + kCtlLayer4Ext, 0u);
-    wr(kCtl4 + kCtlLayer4Ext2, 0u);
     wr(kCtl4 + kCtlLayer4Ext3, 0u);
-    wr(kCtl4 + kCtlLayer4Ext4, 2u); /* DMA4 @ STAGE_0 */
     wr(kCtl4 + kCtlLayer5, dual ? kCtlBorderOut : 0u);
     wr(kCtl4 + kCtlLayer5Ext, 0u);
     wr(kCtl4 + kCtlLayer5Ext2, 0u);
@@ -600,13 +704,14 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     wr(kCtl4 + kCtlMerge3dFlush, dual ? kMerge3d2Bit : 0u);
     wr(kCtl4 + kCtlIntfFlush, 1u);
     wr(kCtl4 + kCtlPeriphFlush, 1u);
-    uint32_t flush = kCtlFlushDma4 | kCtlFlushLm4 | kCtlFlushCtl | kCtlFlushPeriph | kCtlFlushIntf;
+    uint32_t flush = pipe.flush | kCtlFlushLm4 | kCtlFlushCtl | kCtlFlushPeriph | kCtlFlushIntf;
     if (dual) flush |= kCtlFlushDma5 | kCtlFlushLm5 | kCtlFlushMerge3d;
     wr(kCtl4 + kCtlFlush, flush);
     wr(kCtl4 + kCtlStart, 1u);
 
     /* 6. Enable INTF_0 timing engine & hardware VSync IRQ (SPI 83 bit 25) */
     wr(kIntf0 + kIntfTimingEn, 1u);
+    if (dock) armSignatures();
     tb710fu_ext_vblank_enable(true);
 
     gScanout.dual = dual;
@@ -623,8 +728,8 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     __atomic_store_n(&gScanout.stopping, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gScanout.active, 1u, __ATOMIC_RELEASE);
 
-    printf("TB710FU DP Scanout: CTL_4/LM_4%s/DMA4%s/INTF_0 active %ux%u@%uHz (iova=0x%x blk=%d pctl=0x%x)\n",
-           dual ? "+5" : "", dual ? "+5" : "", w, h, m.refresh_hz,
+    printf("TB710FU DP Scanout: CTL_4/LM_4%s/DMA%u%s/INTF_0 active %ux%u@%uHz (iova=0x%x blk=%d pctl=0x%x)\n",
+           dual ? "+5" : "", pipe.id, dual ? "+5" : "", w, h, m.refresh_hz,
            iova, useBlack ? 1 : 0, gScanout.panelCtlMask);
     return true;
 }
@@ -652,13 +757,25 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
     const bool dual = gScanout.dual;
     const uint32_t sliceW = dual ? (w / 2u) : w;
 
-    const uint32_t err4 = rd(kSsppDma4 + kSsppErrStatus);
-    if (err4) {
-        gScanout.dmaErrs++;
-        wr(kSsppDma4 + kSsppErrStatus, 1u << 31);
+    // A route change is part of the next ordinary swap, never a second flip
+    // from sysctl. Recheck ownership at commit time, not just at request time.
+    uint32_t flush = gScanout.pipe.flush | kCtlFlushLm4 | kCtlFlushCtl;
+    const bool change = gScanout.dock && !useBlack && !flushPending() &&
+                        gScanout.requestedPipe != gScanout.pipe.id;
+    if (change) {
+        const Pipe &next = gScanout.requestedPipe == 2u ? kDma2 : kDma4;
+        if (!checkOwnership(false, next)) {
+            captureInherited(next);
+            gScanout.pipe = next;
+            flush |= next.flush;
+        } else {
+            gScanout.requestedPipe = gScanout.pipe.id;
+        }
     }
-    programPipe(kSsppDma4, 0u, sliceW, w, h, effIova, effStride, useBlack);
-    uint32_t flush = kCtlFlushDma4 | kCtlFlushLm4 | kCtlFlushCtl;
+    const uint32_t base = gScanout.pipe.base;
+    if (rd(base + kSsppErrStatus)) ++gScanout.dmaErrs;
+    programPipe(base, 0u, sliceW, w, h, effIova, effStride, useBlack);
+    if (change) routeLeft(gScanout.pipe, false);
     if (dual) {
         const uint32_t err5 = rd(kSsppDma5 + kSsppErrStatus);
         if (err5) {

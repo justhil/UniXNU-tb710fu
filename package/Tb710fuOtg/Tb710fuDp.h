@@ -193,6 +193,7 @@ static struct sysctl_oid gDpStatusOid;
 static struct sysctl_oid gDpBistOid;
 static struct sysctl_oid gDpRetrainOid;
 static struct sysctl_oid gDpModeOid;
+static struct sysctl_oid gDpPipeOid;
 static struct sysctl_oid gDpDiagOid;
 
 static inline uint32_t rd(uint32_t off) { return gDp.dp.va[off / 4u]; }
@@ -1479,6 +1480,30 @@ static int dpRetrainSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_re
     return 0;
 }
 
+// Select a source for the next nonblank swap. Keep MSA, pixel0_clk, LINK,
+// HPD and WindowServer topology unchanged. Never retain a request over unplug.
+static int dpPipeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    IOLockLock(gDp.lock);
+    const uint32_t stream = gDp.streamAttempt; // sysctl copy may sleep across a replug
+    int val = DpScanout::gScanout.dock ? static_cast<int>(DpScanout::gScanout.requestedPipe) : 0;
+    IOLockUnlock(gDp.lock);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 2 && val != 4) return 22;
+    IOLockLock(gDp.lock);
+    int rc = 16; // EBUSY
+    if (stream == gDp.streamAttempt && gDp.stage == 5 && gDp.mapped &&
+        DpPhy::gPhy.linkClkOn && DpPhy::gPhy.pixelClkOn &&
+        outputWantedLocked() && !gDp.bistActive && !gDp.bistWanted && !gDp.retrainReq &&
+        !gDp.workPending && DpScanout::isActive() && !DpScanout::isStopping() &&
+        DpScanout::gScanout.dock && !DpScanout::checkOwnership(false, val == 2 ? DpScanout::kDma2 : DpScanout::kDma4)) {
+        DpScanout::gScanout.requestedPipe = static_cast<uint32_t>(val);
+        rc = 0;
+    }
+    IOLockUnlock(gDp.lock);
+    return rc;
+}
+
 static int dpModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     IOLockLock(gDp.lock);
     int val = gDp.forceMode;
@@ -1512,7 +1537,7 @@ static void readStreamPeriodsLocked(uint32_t &line, uint32_t &frame) {
 }
 
 static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[1024];
+    char buf[1280];
     uint8_t ds[4] = {}, rdInt = 0u, lcfg[9] = {}, post[8] = {}, pwr = 0u;
     uint32_t c[12] = {};
     IOLockLock(gDp.lock);
@@ -1532,6 +1557,8 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
         const uint32_t p0Sc   = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegStreamCfg) : 0u;
         uint32_t line, frame;
         readStreamPeriodsLocked(line, frame);
+        const auto px = DpPhy::gPhy.pixelClkOn && gDp.stage == 5 && !gDp.bistActive
+                        ? DpScanout::pixelDiag() : DpScanout::PixelDiag{};
         snprintf(buf, sizeof(buf),
                  "fm=%d mode=(%u,%u,%u,%u %u,%u,%u,%u hn=%u vn=%u) "
                  "dpcd=(ds=%02x.%02x.%02x.%02x ri=%02x pwr=%02x lcfg=%02x.%02x.%02x/%02x.%02x "
@@ -1539,7 +1566,9 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
                  "lnk=(mc=%x sc=%x cc=%x m=%u n=%u tot=%x st=%x swp=%x act=%x misc=%x vb=%x vb2=%x lm=%x mr=%x tu=%x) "
                  "p0=(bist=%x te=%x ic=%x tpg=%x tcfg=%x dto=%x sc=%x) "
                  "period=(line=%u frame=%u) ahb=(cc=%x ca=%x i1=%x i2=%x) "
-                 "cc=(p0=%x/%x m=%u n=%x d=%x cb=%x l=%x/%x div=%x lcb=%x icb=%x acb=%x)",
+                 "cc=(p0=%x/%x m=%u n=%x d=%x cb=%x l=%x/%x div=%x lcb=%x icb=%x acb=%x) "
+                 "pipe=(dma=%u req=%u inherited=%x/%x fmt=%x stride=%u fetch=%x ext=%x/%x mux=%x) "
+                 "misr=(frame=%u valid=%x lm4=%08x intf0=%08x)",
                  gDp.forceMode,
                  gDp.activeMode.h_active, gDp.activeMode.h_blank, gDp.activeMode.h_front_porch, gDp.activeMode.h_sync_width,
                  gDp.activeMode.v_active, gDp.activeMode.v_blank, gDp.activeMode.v_front_porch, gDp.activeMode.v_sync_width,
@@ -1557,7 +1586,9 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
                  p0Bist, p0Te, p0Ic, p0Tpg, p0Tcfg, p0Dto, p0Sc, line, frame,
                  rd(kAhb + kRegClkCtrl), rd(kAhb + kRegClkActive),
                  rd(kAhb + kRegIntrStatus), rd(kAhb + kRegIntrStatus2),
-                 c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]);
+                 c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11],
+                 px.pipe, px.request, px.beforeExcl, px.beforeMulti, px.format, px.stride,
+                 px.fetch, px.ext2, px.ext4, px.mux, px.frame, px.valid, px.lm, px.intf);
     } else {
         snprintf(buf, sizeof(buf),
                  "idle stage=%d mapped=%d aux=%d lclk=%d pclk=%d "
@@ -1661,6 +1692,15 @@ static void start() {
     gDpModeOid.oid_fmt = "I";
     gDpModeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gDpModeOid);
+
+    gDpPipeOid.oid_parent = &sysctl__kern_children;
+    gDpPipeOid.oid_number = OID_AUTO;
+    gDpPipeOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gDpPipeOid.oid_name = "tb710fu_dp_pipe";
+    gDpPipeOid.oid_handler = dpPipeSysctl;
+    gDpPipeOid.oid_fmt = "I";
+    gDpPipeOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gDpPipeOid);
 
     gDpDiagOid.oid_parent = &sysctl__kern_children;
     gDpDiagOid.oid_number = OID_AUTO;
