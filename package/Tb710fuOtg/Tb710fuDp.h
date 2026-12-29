@@ -121,7 +121,11 @@ struct State {
     bool bistActive;
     bool disabled;
     bool dpuRestarting;
-    int forceMode; /* 0=auto/native external display, 1=1080p60 BIST, 2=720p60 BIST */
+    int forceMode; /* 0=auto, 1=CTA 1080p60, 2=CTA 720p60, 3=EDID 1440p60, 4=off */
+    int faultHold; /* Keep a failed output offline until a new cable or explicit retry. */
+    uint32_t streamAttempt;
+    bool firstFrame;
+    bool sinkSyncValid;
 
     /* AltMode state from PMIC GLINK */
     uint8_t port;
@@ -367,6 +371,11 @@ static bool parseDtd(const uint8_t d[18], Tb710fuDpTiming &m, bool preferred) {
 
 static bool modeFitsBudget(const Tb710fuDpTiming &m, uint32_t lanes, uint32_t rateMbps) {
     if (!m.h_active || !m.v_active || !m.pixel_clock_khz || !lanes || !rateMbps) return false;
+    if (m.h_active < 640u || m.v_active < 480u || m.h_active > 3840u || m.v_active > 2160u ||
+        (m.h_active & 1u) || !m.h_sync_width || !m.v_sync_width ||
+        m.h_blank <= m.h_front_porch + m.h_sync_width ||
+        m.v_blank <= m.v_front_porch + m.v_sync_width ||
+        m.refresh_hz < 24u || m.refresh_hz > 144u) return false;
     const uint64_t stride = ((uint64_t)m.h_active * 4ull + 63ull) & ~63ull;
     if (stride * (uint64_t)m.v_active > kMaxFrameBytes) return false;
     if (gDp.sinkMaxTmdsKhz != 0u && m.pixel_clock_khz > gDp.sinkMaxTmdsKhz) return false;
@@ -407,18 +416,35 @@ static Tb710fuDpTiming makeCeaMode(uint32_t vic) {
     return m;
 }
 
+static bool sameTiming(const Tb710fuDpTiming &a, const Tb710fuDpTiming &b) {
+    return a.pixel_clock_khz == b.pixel_clock_khz && a.refresh_hz == b.refresh_hz &&
+           a.h_active == b.h_active && a.h_blank == b.h_blank &&
+           a.h_front_porch == b.h_front_porch && a.h_sync_width == b.h_sync_width &&
+           a.v_active == b.v_active && a.v_blank == b.v_blank &&
+           a.v_front_porch == b.v_front_porch && a.v_sync_width == b.v_sync_width &&
+           a.h_sync_neg == b.h_sync_neg && a.v_sync_neg == b.v_sync_neg;
+}
+
+static bool matchesSelection(const Tb710fuDpTiming &m) {
+    switch (gDp.forceMode) {
+    case 0: return true;
+    case 1: return sameTiming(m, makeCeaMode(16));
+    case 2: return sameTiming(m, makeCeaMode(4));
+    case 3: return m.h_active == 2560 && m.v_active == 1440 && m.refresh_hz == 60;
+    default: return false;
+    }
+}
+
 static void addModeUnique(Tb710fuDpTiming *list, unsigned &count, const Tb710fuDpTiming &cand,
                           uint32_t lanes, uint32_t rateMbps) {
-    if (count >= TB710FU_DP_MAX_MODES) return;
-    if (!modeFitsBudget(cand, lanes, rateMbps)) return;
+    if (!matchesSelection(cand) || !modeFitsBudget(cand, lanes, rateMbps)) return;
     for (unsigned i = 0; i < count; ++i) {
-        if (list[i].h_active == cand.h_active && list[i].v_active == cand.v_active &&
-            list[i].refresh_hz == cand.refresh_hz) {
+        if (sameTiming(list[i], cand)) {
             if (cand.preferred) list[i].preferred = 1u;
             return;
         }
     }
-    list[count++] = cand;
+    if (count < TB710FU_DP_MAX_MODES) list[count++] = cand;
 }
 
 static void parseEdidIdentity(const uint8_t e[128]) {
@@ -463,6 +489,8 @@ static bool isBetterPreferred(const Tb710fuDpTiming &a, const Tb710fuDpTiming &b
 
 static void collectModesForLink(uint32_t lanes, uint32_t rateMbps) {
     gDp.modeCount = 0u;
+    gDp.activeModeValid = false;
+    gDp.activeMode = {};
     if (gDp.edidLen >= 128u) {
         /* 1. Block 0 DTDs (slot 0 is EDID native preferred timing) */
         for (int off = 54; off <= 108; off += 18) {
@@ -504,50 +532,28 @@ static void collectModesForLink(uint32_t lanes, uint32_t rateMbps) {
             }
         }
     }
-    /* Always ensure standard 1080p60 and 720p60 fallbacks are selectable if link allows */
-    addModeUnique(gDp.modes, gDp.modeCount, makeCeaMode(16u), lanes, rateMbps);
-    addModeUnique(gDp.modes, gDp.modeCount, makeCeaMode(4u), lanes, rateMbps);
-    if (gDp.modeCount == 0u) {
-        gDp.modes[0] = makeCeaMode(16u);
-        gDp.modes[0].preferred = 1u;
-        gDp.modeCount = 1u;
+    // Missing/unusable EDID is not permission to exceed either link or bridge budget.
+    if (!gDp.modeCount) {
+        addModeUnique(gDp.modes, gDp.modeCount, makeCeaMode(16u), lanes, rateMbps);
+        addModeUnique(gDp.modes, gDp.modeCount, makeCeaMode(4u), lanes, rateMbps);
     }
-
-    /* Guarantee exactly one preferred mode:
-     *   - On 2-lane active DP->HDMI dock converters (branch port), default preferred to standard
-     *     CEA-861 1920x1080@60 (VIC 16, 148.5 MHz) for 100% first-plug HDMI bridge sync; higher
-     *     resolutions (2560x1440@60 / 4K30) remain selectable in macOS System Settings -> Displays.
-     *   - On native DP / 4-lane C2DP, prefer EDID slot 0 native timing (or highest >= 60Hz mode). */
-    if (gDp.isBranchConverter && lanes <= 2u && gDp.forceMode == 0) {
-        int idx1080 = -1;
-        for (unsigned i = 0; i < gDp.modeCount; ++i) {
-            if (gDp.modes[i].h_active == 1920u && gDp.modes[i].v_active == 1080u &&
-                gDp.modes[i].refresh_hz >= 59u && gDp.modes[i].refresh_hz <= 61u) {
-                idx1080 = (int)i;
-                break;
-            }
-        }
-        if (idx1080 >= 0) {
-            for (unsigned i = 0; i < gDp.modeCount; ++i) gDp.modes[i].preferred = 0u;
-            gDp.modes[idx1080].preferred = 1u;
-        }
-    }
-    bool hasPref = false;
+    if (!gDp.modeCount) return;
+    unsigned best = 0;
+    const bool preferCta = gDp.isBranchConverter && lanes <= 2u;
+    const auto vic16 = makeCeaMode(16u);
     for (unsigned i = 0; i < gDp.modeCount; ++i) {
-        if (gDp.modes[i].preferred) { hasPref = true; break; }
+        const auto &m = gDp.modes[i];
+        if (preferCta && sameTiming(m, vic16)) { best = i; break; }
+        const auto &b = gDp.modes[best];
+        if (m.preferred != b.preferred ? m.preferred : isBetterPreferred(m, b)) best = i;
     }
-    if (!hasPref) {
-        unsigned bestIdx = 0u;
-        for (unsigned i = 1u; i < gDp.modeCount; ++i) {
-            if (isBetterPreferred(gDp.modes[i], gDp.modes[bestIdx])) bestIdx = i;
-        }
-        gDp.modes[bestIdx].preferred = 1u;
+    if (gDp.forceMode) {
+        gDp.modes[0] = gDp.modes[best];
+        best = 0;
+        gDp.modeCount = 1;
     }
-
-    gDp.activeMode = gDp.modes[0];
-    for (unsigned i = 0; i < gDp.modeCount; ++i) {
-        if (gDp.modes[i].preferred) { gDp.activeMode = gDp.modes[i]; break; }
-    }
+    for (unsigned i = 0; i < gDp.modeCount; ++i) gDp.modes[i].preferred = (i == best);
+    gDp.activeMode = gDp.modes[best];
     gDp.activeModeValid = true;
 }
 
@@ -738,10 +744,82 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
     return true;
 }
 
-static void ackIntr2VideoBits() {
-    const uint32_t st = rd(kAhb + kRegIntrStatus2);
-    const uint32_t mask = (1u << 0) | (1u << 3) | (1u << 6) | (1u << 9);
-    if (st & mask) wr(kAhb + kRegIntrStatus2, (st & mask) << 1);
+static void beginStreamAttemptLocked() {
+    ++gDp.streamAttempt;
+    gDp.stage = 4;
+    gDp.lastErr = 0;
+    gDp.lastIntr2 = gDp.lastMlReady = 0u;
+    gDp.sinkSync205 = 0xffu;
+    gDp.sinkSyncValid = gDp.firstFrame = false;
+    gDp.bistActive = false;
+}
+
+static bool failStreamLocked(int error) {
+    gDp.stage = -5;
+    gDp.lastErr = error;
+    gDp.bistActive = false;
+    if (!DpScanout::stop()) {
+        gDp.stage = -6; // retain mappings and clocks until a confirmed drain
+    } else if (gDp.mapped) {
+        if (DpPhy::gPhy.linkClkOn) wr(kLink + kRegStateCtrl, 0u);
+        if (DpPhy::gPhy.pixelClkOn) {
+            wr(kP0 + kRegTimingEngineEn, 0u);
+            wr(kP0 + kRegBistEnable, 0u);
+            wr(kP0 + kRegTpgMainCtrl, 0u);
+        }
+    }
+    printf("TB710FU DP: stream refused err=%d frame=%d i2=%x ml=%x drain=%d\n",
+           error, gDp.firstFrame, gDp.lastIntr2, gDp.lastMlReady, gDp.stage == -6);
+    return false;
+}
+
+static bool sendVideoLocked(const Tb710fuDpTiming &m, bool tpg) {
+    // Two frame periods plus guard time, including 24/30 Hz. TPG has no DPU frame counter.
+    const uint32_t budgetUs = 2000000u / m.refresh_hz + 5000u;
+    if (!tpg) {
+        const uint32_t initial = DpScanout::frameCount();
+        for (unsigned elapsed = 0; elapsed < budgetUs; elapsed += 500u) {
+            IODelay(500);
+            if (DpScanout::frameCount() != initial && !DpScanout::flushPending()) {
+                gDp.firstFrame = true;
+                break;
+            }
+        }
+        if (!gDp.firstFrame) return failStreamLocked(-121);
+    }
+    // INTR_STATUS2 has status/ack/mask triplets. Poll without unmasking a CPU IRQ.
+    // Ack an old completion *after* deasserting SEND_VIDEO, then prove it cleared.
+    wr(kLink + kRegStateCtrl, 0u);
+    IODelay(200);
+    if (rd(kAhb + kRegIntrStatus2) & 1u) wr(kAhb + kRegIntrStatus2, 2u);
+    gDp.lastIntr2 = rd(kAhb + kRegIntrStatus2);
+    if (gDp.lastIntr2 & 1u) return failStreamLocked(-122);
+    wr(kLink + kRegStateCtrl, 0x80u);
+    for (unsigned elapsed = 0; elapsed < budgetUs + 40000u; elapsed += 100u) {
+        gDp.lastIntr2 = rd(kAhb + kRegIntrStatus2);
+        gDp.lastMlReady = rd(kLink + kRegMainlinkReady);
+        if ((gDp.lastIntr2 & gDp.lastMlReady & 1u) != 0u) break;
+        IODelay(100);
+    }
+    if (!(gDp.lastIntr2 & 1u)) return failStreamLocked(-123);
+    if (!(gDp.lastMlReady & 1u)) return failStreamLocked(-124);
+    // 0x205 is downstream telemetry, not proof of a visible image. Don't hold the
+    // IOMFB gate through seven retries or substitute a previous receiver's answer.
+    IODelay(4000);
+    uint8_t sink = 0u;
+    if (auxTransferOnce(true, true, 0x205u, &sink, 1u, false, false) == 1) {
+        gDp.sinkSync205 = sink;
+        gDp.sinkSyncValid = true;
+    }
+    gDp.lastMlReady = rd(kLink + kRegMainlinkReady);
+    if (!(gDp.lastMlReady & 1u)) return failStreamLocked(-124);
+    gDp.activeMode = m;
+    gDp.activeModeValid = true;
+    gDp.dpuRestarting = false;
+    gDp.bistActive = tpg;
+    gDp.stage = 5;
+    gDp.lastErr = 0;
+    return true;
 }
 
 static bool linkStillLockedLocked() {
@@ -755,14 +833,13 @@ static bool linkStillLockedLocked() {
 /* Program SM8650 widebus (2 px/clk) DP pixel clock, MSA, TU, and P0 registers.
  * When sendVideo is false, caller brings up DPU INTF_0 first and then pulses 0 -> 0x80. */
 static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool sendVideo) {
-    if (!m.h_active || !m.v_active || !m.pixel_clock_khz || !gDp.trainedRateMbps || !gDp.trainedLanes) {
-        return false;
-    }
+    if (DpScanout::isActive() || !gDp.mapped || !DpPhy::gPhy.linkClkOn) return false;
+    beginStreamAttemptLocked();
+    if (!matchesSelection(m) || !modeFitsBudget(m, gDp.trainedLanes, gDp.trainedRateMbps))
+        return failStreamLocked(-126);
     /* SM8650 widebus = 1 -> DPU INTF_0 and DP P0 run at pixel_clock_khz / 2 */
-    if (!DpPhy::configurePixelClock(m.pixel_clock_khz / 2u, gDp.trainedRateMbps)) {
-        gDp.lastErr = -120;
-        return false;
-    }
+    if (!DpPhy::configurePixelClock(m.pixel_clock_khz / 2u, gDp.trainedRateMbps))
+        return failStreamLocked(-120);
     wr(kP0 + kRegDscDto, 0u);
 
     /* Re-apply lane mapping, CONFIG_CTRL, MISC1_MISC0 with pixel0_clk active */
@@ -870,7 +947,6 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
         wr(kP0 + kRegTpgVideoCfg, 0x05u);
         wr(kP0 + kRegBistEnable, 1u);
         wr(kP0 + kRegTimingEngineEn, rd(kP0 + kRegTimingEngineEn) | 0x101u);
-        gDp.bistActive = true;
     } else {
         wr(kP0 + kRegTpgMainCtrl, 0u);
         wr(kP0 + kRegBistEnable, 0u);
@@ -889,22 +965,7 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
     wr(kLink + kRegMisrCtrl, 0x501u);
     wr(kLink + kRegSrcCrcCtrl, 0x101u);
 
-    if (sendVideo) {
-        ackIntr2VideoBits();
-        wr(kLink + kRegStateCtrl, 0x00u);
-        IODelay(200);
-        wr(kLink + kRegStateCtrl, 0x80u);
-        for (unsigned i = 0; i < 400u; ++i) {
-            gDp.lastIntr2 = rd(kAhb + kRegIntrStatus2);
-            if (rd(kLink + kRegMainlinkReady) & 1u) break;
-            IODelay(100);
-        }
-        gDp.lastMlReady = rd(kLink + kRegMainlinkReady);
-        uint8_t s205 = 0u;
-        if (auxDpcdRead(0x00205u, &s205, 1u) >= 0) gDp.sinkSync205 = s205;
-        gDp.stage = 5;
-    }
-    return true;
+    return !sendVideo || sendVideoLocked(m, enableTpg);
 }
 
 /* Dispatch hotplug callback OUTSIDE gDp.lock with retain/release lifecycle protection */
@@ -969,18 +1030,14 @@ static bool probeAuxWithPolarityLocked(bool reverse, bool dpOnly4Lane) {
     return auxDpcdRead(0x00000u, gDp.dpcd, 16u) >= 0;
 }
 
-static void finishDisconnectHardwareLocked() {
+static bool finishDisconnectHardwareLocked() {
     dpCrashMark("dp:dpu_stop");
-    bool stopped = DpScanout::stop();
-    for (unsigned retry = 0; !stopped && retry < 15u; ++retry) {
-        IOSleep(50);
-        stopped = DpScanout::stop();
-    }
-    if (!stopped) {
-        /* Never gate pixel0_clk/link_clk while DPU INTF_0 is still draining (PR #335). */
+    if (!DpScanout::stop()) {
+        /* Retain both clocks and DMA ownership. The worker retries outside the lock. */
         dpCrashMark("dp:stop_deferred");
-        printf("TB710FU DP: DPU stop still pending; deferring PHY powerOff\n");
-        return;
+        gDp.stage = -6;
+        gDp.lastErr = -125;
+        return false;
     }
     if (gDp.mapped) {
         /* NEVER touch DP P0 without pixel0_clk or DP LINK without link_clk (SM8650 NoC hang!). */
@@ -998,8 +1055,8 @@ static void finishDisconnectHardwareLocked() {
     dpCrashMark("dp:phy_off");
     DpPhy::powerOff(false);
     (void)Wcd939x::configure(gDp.orientation == 1u, false, true);
-    gDp.stage = 0;
-    gDp.lastErr = 0;
+    gDp.stage = gDp.faultHold ? -5 : 0;
+    gDp.lastErr = gDp.faultHold;
     gDp.edidLen = 0;
     gDp.modeCount = 0;
     gDp.activeModeValid = false;
@@ -1009,15 +1066,28 @@ static void finishDisconnectHardwareLocked() {
     gDp.trainedLanes = 0;
     gDp.autoFlipped = false;
     dpCrashMark("dp:disconnected");
-    printf("TB710FU DP: disconnected\n");
+    printf("TB710FU DP: disconnected (hold=%d)\n", gDp.faultHold);
+    return true;
+}
+
+static bool pluggedLocked() {
+    return gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u;
+}
+
+static bool outputWantedLocked() {
+    return pluggedLocked() && gDp.forceMode != 4 && !gDp.faultHold;
+}
+
+static bool isTmdsPort(uint8_t type) {
+    return type == 2u || type == 3u; // DPCD 0x80: 1 VGA, 2 DVI, 3 HDMI
 }
 
 static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
     if (outFinishDisconnect) *outFinishDisconnect = false;
-    const bool dpPlugged = (gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u);
-    if (!dpPlugged) {
+    if (!outputWantedLocked()) {
         HotplugPending notify = {};
-        if (gDp.stage > 0 || gDp.hotplugNotifiedPlug) {
+        if (gDp.stage != 0 || gDp.hotplugNotifiedPlug || DpScanout::isActive() ||
+            DpPhy::gPhy.auxReady || DpPhy::gPhy.linkClkOn || DpPhy::gPhy.pixelClkOn) {
             /* Phase 1 of unplug: mark disconnected and notify ExternalDisplay FIRST
              * while pixel0_clk/link_clk are still ON so DPU stops and SMMU unmaps safely.
              * Phase 2 (finishDisconnectHardwareLocked) runs AFTER dispatchHotplugUnlocked(). */
@@ -1037,7 +1107,16 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
         gDp.mapped = true;
     }
 
-    if (DpScanout::isActive()) (void)DpScanout::stop();
+    if (DpScanout::isActive() && !DpScanout::stop()) {
+        gDp.stage = -6;
+        gDp.lastErr = -125;
+        return {};
+    }
+    gDp.activeModeValid = false;
+    gDp.modeCount = gDp.trainedRateMbps = gDp.trainedLanes = 0;
+    gDp.sinkSync205 = 0xffu;
+    gDp.sinkSyncValid = gDp.bistActive = gDp.firstFrame = false;
+    gDp.lastIntr2 = gDp.lastMlReady = 0;
     if (!DpPhy::enableCoreClocks()) {
         gDp.stage = -2;
         gDp.lastErr = -19;
@@ -1067,24 +1146,21 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
     gDp.stage = 2;
     gDp.isBranchConverter = false;
     gDp.sinkMaxTmdsKhz = 0u;
-    gDp.sinkSync205 = 0u;
     if (gDp.dpcd[5] & 0x01u) { /* DWN_STRM_PORT_PRESENT */
         const uint8_t portType = (gDp.dpcd[5] >> 1) & 0x03u; /* 2 = HDMI / DVI */
         if (portType == 2u) gDp.isBranchConverter = true;
         if (gDp.dpcd[5] & 0x10u) { /* detailed 4-byte downstream port capability @ 0x00080 */
             uint8_t dcap[4] = {};
             if (auxDpcdRead(0x00080u, dcap, 4u) >= 0) {
-                const uint8_t dt = dcap[0] & 0x07u; /* 3=HDMI, 1=DVI, 4=Other */
-                if (dt == 3u || dt == 1u) {
-                    gDp.isBranchConverter = true;
+                gDp.isBranchConverter = isTmdsPort(dcap[0] & 0x07u);
+                if (gDp.isBranchConverter) {
                     if (dcap[1] > 0u) gDp.sinkMaxTmdsKhz = (uint32_t)dcap[1] * 2500u;
                 }
             }
         } else {
             uint8_t sc = 0u;
-            if (auxDpcdRead(0x00080u, &sc, 1u) >= 0 && (sc & 0x07u) == 3u) {
-                gDp.isBranchConverter = true;
-            }
+            if (auxDpcdRead(0x00080u, &sc, 1u) >= 0)
+                gDp.isBranchConverter = isTmdsPort(sc & 0x07u);
         }
     }
     dpCrashMark("dp:edid");
@@ -1103,7 +1179,7 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
         gDp.stage = 3;
     } else {
         strlcpy(gDp.mfg, "DPX", sizeof(gDp.mfg));
-        strlcpy(gDp.monitorName, "Fallback1080p", sizeof(gDp.monitorName));
+        strlcpy(gDp.monitorName, "External DP", sizeof(gDp.monitorName));
         gDp.productId = 0;
         gDp.widthCm = 0;
         gDp.heightCm = 0;
@@ -1166,6 +1242,11 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
     }
 
     collectModesForLink(gDp.trainedLanes, gDp.trainedRateMbps);
+    if (!gDp.activeModeValid) {
+        gDp.stage = -5;
+        gDp.lastErr = -126;
+        return {};
+    }
     gDp.stage = 4;
     gDp.lastErr = 0;
     printf("TB710FU DP: trained %ux%uMbps (dp4=%d rev=%d) '%s' modes=%u pref=%ux%u@%uHz edid=%uB\n",
@@ -1174,74 +1255,79 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
            gDp.activeMode.h_active, gDp.activeMode.v_active, gDp.activeMode.refresh_hz, gDp.edidLen);
 
     if (gDp.bistWanted) {
-        Tb710fuDpTiming m = gDp.activeMode;
-        if (gDp.forceMode == 1) m = makeCeaMode(16u);
-        else if (gDp.forceMode == 2) m = makeCeaMode(4u);
-        (void)programStreamLocked(m, true, true);
+        if (!programStreamLocked(gDp.activeMode, true, true))
+            printf("TB710FU DP: BIST not started err=%d\n", gDp.lastErr);
         return {};
     }
     return takeHotplugNotificationLocked(true);
 }
 
+/* All OUT callbacks run synchronously on the framebuffer gate without gDp.lock.
+ * In particular, never clear hotplugNotifiedPlug to fake an unplug: that drops
+ * the only opportunity to drain the old head before retraining or entering TPG. */
+static void processWork() {
+    IOLockLock(gDp.lock);
+    gDp.workPending = false;
+    const bool retrain = gDp.retrainReq;
+    gDp.retrainReq = false;
+    const bool irqOnly = !retrain && gDp.hpdIrq && gDp.bistWanted == gDp.bistActive;
+    gDp.hpdIrq = 0;
+    if (irqOnly && outputWantedLocked() && gDp.stage >= 4 && linkStillLockedLocked()) {
+        IOLockUnlock(gDp.lock);
+        return;
+    }
+    bool cleanup = false;
+    HotplugPending out = {};
+    if (!outputWantedLocked()) {
+        out = runBringupLocked(&cleanup);
+    } else if (gDp.hotplugNotifiedPlug || DpScanout::isActive() || gDp.stage > 0 ||
+               DpPhy::gPhy.auxReady || DpPhy::gPhy.linkClkOn || DpPhy::gPhy.pixelClkOn) {
+        gDp.stage = 0;
+        out = takeHotplugNotificationLocked(false);
+        cleanup = true;
+    }
+    if (cleanup) {
+        IOLockUnlock(gDp.lock);
+        dispatchHotplugUnlocked(out);
+        IOLockLock(gDp.lock);
+        for (unsigned retry = 0; !finishDisconnectHardwareLocked(); ++retry) {
+            IOLockUnlock(gDp.lock);
+            if (retry >= 15u) return;
+            IOSleep(50);
+            IOLockLock(gDp.lock);
+        }
+        // An unplug/replug or new user request may have arrived during the callback.
+        if (gDp.workPending) { IOLockUnlock(gDp.lock); return; }
+    }
+    HotplugPending pending = {};
+    if (outputWantedLocked()) {
+        pending = runBringupLocked(nullptr);
+        if (gDp.stage < 0) {
+            const int failedStage = gDp.stage, error = gDp.lastErr;
+            if (finishDisconnectHardwareLocked()) {
+                gDp.stage = failedStage;
+                gDp.lastErr = error;
+            }
+        }
+    }
+    IOLockUnlock(gDp.lock);
+    dispatchHotplugUnlocked(pending);
+}
+
 static void dpWorker(void *, wait_result_t) {
     for (;;) {
         IOLockLock(gDp.lock);
-        while (!gDp.workPending) {
-            IOLockSleep(gDp.lock, &gDp.workPending, THREAD_UNINT);
-        }
-        gDp.workPending = false;
-        const bool retrain = gDp.retrainReq;
-        gDp.retrainReq = false;
-        HotplugPending pending = {};
-        bool finishDisconnect = false;
-        if (retrain && gDp.hpdIrq != 0u && gDp.stage >= 4 &&
-            gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u &&
-            linkStillLockedLocked()) {
-            gDp.hpdIrq = 0u;
-        } else if (retrain || gDp.stage < 4 || gDp.hpdState == 0u) {
-            const bool dpPluggedNow = (gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u);
-            if (retrain && dpPluggedNow && gDp.hotplugNotifiedPlug) {
-                /* Force unplug/replug transition ONLY on explicit retrain while still plugged.
-                 * Never clear hotplugNotifiedPlug on disconnect, or runBringupLocked() will
-                 * suppress the hotplug OUT callback and leave ExternalDisplay dangling! */
-                gDp.hotplugNotifiedPlug = false;
-            }
-            pending = runBringupLocked(&finishDisconnect);
-        } else if (gDp.stage >= 4 && gDp.bistWanted != gDp.bistActive) {
-            if (gDp.bistWanted) {
-                (void)DpScanout::stop();
-                Tb710fuDpTiming m = gDp.activeMode;
-                if (gDp.forceMode == 1) m = makeCeaMode(16u);
-                else if (gDp.forceMode == 2) m = makeCeaMode(4u);
-                (void)programStreamLocked(m, true, true);
-            } else {
-                if (gDp.mapped && DpPhy::gPhy.pixelClkOn) {
-                    wr(kP0 + kRegTpgMainCtrl, 0u);
-                    wr(kP0 + kRegBistEnable, 0u);
-                }
-                gDp.bistActive = false;
-                gDp.hotplugNotifiedPlug = false;
-                pending = takeHotplugNotificationLocked(true);
-            }
-        }
+        while (!gDp.workPending) IOLockSleep(gDp.lock, &gDp.workPending, THREAD_UNINT);
         IOLockUnlock(gDp.lock);
-        dispatchHotplugUnlocked(pending);
-        if (finishDisconnect) {
-            IOLockLock(gDp.lock);
-            const bool stillUnplugged = !(gDp.svid == 0xff01u && gDp.hpdState != 0u && gDp.muxCtrl != 0u);
-            if (stillUnplugged) {
-                finishDisconnectHardwareLocked();
-            }
-            IOLockUnlock(gDp.lock);
-        }
+        processWork();
     }
 }
 
 static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[1280];
+    char buf[1536];
     uint32_t phyPd = 0u, phyOv = 0u, phyMd = 0u, phyTc = 0u, auxCbcr = 0u, linkDiv = 0u, clkAct = 0u;
     uint32_t dhw[6] = {};
-    uint32_t ext[20] = {};
+    uint32_t ext[23] = {};
     tb710fu_ext_display_stats(ext);
     IOLockLock(gDp.lock);
     DpPhy::readAuxDbg(&phyPd, &phyOv, &phyMd, &phyTc, &auxCbcr, &linkDiv);
@@ -1255,7 +1341,8 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              "edid=(len=%u mfg=%s name=%s modes=%u act=%ux%u@%u pclk=%ukHz) "
              "link=(%ux%uMbps sw=%u pre=%u) bist=%d "
              "dpu=(active=%d dual=%d frames=%u flips=%u errs=%u pctl=%x g=%x fl=%x fp=%x ln=%u a=%x op=%x) "
-             "ext=(conn=%u %ux%u@%u tid=%u ok=%u rej=%u/%u flip=%u ret=%u vs=%u hp=%u irq=%u p=%u/%u/%u/%u px=%u/%u:%08x/%08x)",
+             "ext=(conn=%u %ux%u@%u tid=%u ok=%u rej=%u/%u flip=%u ret=%u vs=%u hp=%u irq=%u p=%u/%u/%u/%u px=%u/%u:%08x/%08x) "
+             "stream=(id=%u fm=%d tpg=%d hold=%d first=%d event=%d ready=%d rxValid=%d latch=%u failed=%u timeout=%u)",
              gDp.stage, gDp.lastErr, gDp.hwVersion,
              gDp.altNotifyCount, gDp.port, gDp.orientation, gDp.muxCtrl, gDp.svid,
              gDp.pinAssignment, gDp.hpdState, gDp.hpdIrq,
@@ -1282,17 +1369,25 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
              ext[8], ext[9], ext[10], ext[11], tb710fu_ext_vblank_count(),
              ext[18], ext[16], ext[17], ext[19],
-             ext[12], ext[13], ext[14], ext[15]);
+             ext[12], ext[13], ext[14], ext[15],
+             gDp.streamAttempt, gDp.forceMode, gDp.bistWanted, gDp.faultHold, gDp.firstFrame,
+             (int)(gDp.lastIntr2 & 1u), (int)(gDp.lastMlReady & 1u), gDp.sinkSyncValid,
+             ext[20], ext[21], ext[22]);
     IOLockUnlock(gDp.lock);
     return sysctl_handle_string(oid, buf, sizeof(buf), req);
 }
 
 static int dpBistSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    IOLockLock(gDp.lock);
     int val = gDp.bistWanted ? 1 : 0;
+    IOLockUnlock(gDp.lock);
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
+    if (val < 0 || val > 1) return 22;
     IOLockLock(gDp.lock);
     gDp.bistWanted = (val != 0);
+    gDp.faultHold = 0;
+    gDp.retrainReq = true;
     gDp.workPending = true;
     IOLockWakeup(gDp.lock, &gDp.workPending, false);
     IOLockUnlock(gDp.lock);
@@ -1303,8 +1398,10 @@ static int dpRetrainSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_re
     int val = 0;
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return 22;
     if (val != 0) {
         IOLockLock(gDp.lock);
+        gDp.faultHold = 0;
         if (val == 2) gDp.flipRevProbe = !gDp.flipRevProbe;
         else if (val == 1) gDp.flipRevProbe = false;
         gDp.hpdIrq = 0u;
@@ -1317,12 +1414,15 @@ static int dpRetrainSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_re
 }
 
 static int dpModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    IOLockLock(gDp.lock);
     int val = gDp.forceMode;
+    IOLockUnlock(gDp.lock);
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
-    if (val < 0 || val > 2) return 22;
+    if (val < 0 || val > 4) return 22;
     IOLockLock(gDp.lock);
     gDp.forceMode = val;
+    gDp.faultHold = 0;
     gDp.hpdIrq = 0u;
     gDp.retrainReq = true;
     gDp.workPending = true;
@@ -1517,7 +1617,7 @@ void tb710fu_dp_set_hotplug_cb(Tb710fuDpHotplugCb cb, void *ctx,
     DpCtrl::gDp.hotplugRelease = release_fn;
     DpCtrl::gDp.hotplugNotifiedPlug = false;
     DpCtrl::HotplugPending p = {};
-    if (cb && DpCtrl::gDp.stage >= 4 && !DpCtrl::gDp.bistWanted) {
+    if (cb && DpCtrl::gDp.stage >= 4 && DpCtrl::outputWantedLocked() && !DpCtrl::gDp.bistWanted) {
         p = DpCtrl::takeHotplugNotificationLocked(true);
     }
     IOLockUnlock(DpCtrl::gDp.lock);
@@ -1558,7 +1658,7 @@ bool tb710fu_dp_hotplug_token_current(void *ctx, uint64_t token) {
 bool tb710fu_dp_is_connected(void) {
     if (!DpCtrl::gDp.lock) return false;
     IOLockLock(DpCtrl::gDp.lock);
-    const bool ok = (DpCtrl::gDp.stage >= 4 && DpCtrl::gDp.hpdState != 0u);
+    const bool ok = DpCtrl::gDp.stage >= 4 && DpCtrl::outputWantedLocked() && !DpCtrl::gDp.bistWanted;
     IOLockUnlock(DpCtrl::gDp.lock);
     return ok;
 }
@@ -1610,24 +1710,43 @@ void tb710fu_dp_get_identity(char mfg[4], uint16_t *product_id,
     IOLockUnlock(DpCtrl::gDp.lock);
 }
 
+void tb710fu_dp_stream_fault(int error) {
+    using namespace DpCtrl;
+    if (!gDp.lock) return;
+    IOLockLock(gDp.lock);
+    if (pluggedLocked() && gDp.hotplugNotifiedPlug && !gDp.retrainReq && !gDp.faultHold) {
+        // Keep the precise reason (first frame / READY / stop), not just the
+        // framebuffer's generic restart failure.
+        gDp.faultHold = (gDp.stage < 0 && gDp.lastErr) ? gDp.lastErr : error;
+        gDp.workPending = true;
+        IOLockWakeup(gDp.lock, &gDp.workPending, false);
+    }
+    IOLockUnlock(gDp.lock);
+}
+
 bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
                           uint32_t stride, bool solid_black) {
     if (!mode || !DpCtrl::gDp.lock) return false;
     DpCtrl::dpCrashMark("dp:dpu_start");
     IOLockLock(DpCtrl::gDp.lock);
-    if (DpCtrl::gDp.stage < 4 || !DpCtrl::gDp.mapped || DpCtrl::gDp.bistWanted) {
+    if (DpCtrl::gDp.stage < 4 || !DpCtrl::gDp.mapped || DpCtrl::gDp.bistWanted ||
+        !DpCtrl::outputWantedLocked() || !DpCtrl::matchesSelection(*mode) ||
+        !DpCtrl::modeFitsBudget(*mode, DpCtrl::gDp.trainedLanes, DpCtrl::gDp.trainedRateMbps)) {
         IOLockUnlock(DpCtrl::gDp.lock);
         return false;
     }
 
     const bool cut = DpScanout::isActive() || DpCtrl::gDp.dpuRestarting;
     if (DpScanout::isActive() && !DpScanout::stop()) {
+        DpCtrl::gDp.stage = -6;
+        DpCtrl::gDp.lastErr = -125;
         IOLockUnlock(DpCtrl::gDp.lock);
         return false;
     }
 
     /* Pause active DP video stream cleanly before switching pixel0_clk / MSA / TU */
-    if (DpPhy::gPhy.linkClkOn) {
+    DpCtrl::gDp.stage = 4;
+    if (cut && DpPhy::gPhy.linkClkOn) {
         DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 1u << 8); /* PUSH_IDLE */
         IODelay(2000);
         DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 0u);
@@ -1639,6 +1758,7 @@ bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
         if (!DpCtrl::trainLink(DpCtrl::gDp.trainedRateMbps, DpCtrl::gDp.trainedLanes,
                                DpCtrl::gDp.effectiveRev, DpCtrl::gDp.enhancedFraming,
                                DpCtrl::gDp.tps3Capable)) {
+            DpCtrl::gDp.stage = -4;
             IOLockUnlock(DpCtrl::gDp.lock);
             return false;
         }
@@ -1650,55 +1770,38 @@ bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
         return false;
     }
     if (!DpScanout::start(*mode, iova, stride, solid_black)) {
-        DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 1u << 8);
+        DpCtrl::failStreamLocked(-127);
         IOLockUnlock(DpCtrl::gDp.lock);
         return false;
     }
-
-    /* Wait for at least 1 DPU INTF_0 active video frame to prime DP P0 FIFO, then cleanly pulse 0 -> 0x80 */
-    const uint32_t fc0 = DpScanout::frameCount();
-    for (unsigned w = 0; w < 40u; ++w) {
-        if (DpScanout::frameCount() != fc0) break;
-        IODelay(500);
-    }
-    IODelay(1000);
-    DpCtrl::ackIntr2VideoBits();
-    DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 0x00u);
-    IODelay(200);
-    DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 0x80u);
-    for (unsigned i = 0; i < 400u; ++i) {
-        DpCtrl::gDp.lastIntr2 = DpCtrl::rd(DpCtrl::kAhb + DpCtrl::kRegIntrStatus2);
-        if (DpCtrl::rd(DpCtrl::kLink + DpCtrl::kRegMainlinkReady) & 1u) break;
-        IODelay(100);
-    }
-    DpCtrl::gDp.lastMlReady = DpCtrl::rd(DpCtrl::kLink + DpCtrl::kRegMainlinkReady);
-    IODelay(4000);
-    uint8_t s205 = 0u;
-    if (DpCtrl::auxDpcdRead(0x00205u, &s205, 1u) >= 0) DpCtrl::gDp.sinkSync205 = s205;
-    DpCtrl::gDp.activeMode = *mode;
-    DpCtrl::gDp.activeModeValid = true;
-    DpCtrl::gDp.dpuRestarting = false;
-    DpCtrl::gDp.stage = 5;
-    printf("TB710FU DP: SEND_VIDEO %ux%u@%uHz ml=0x%x i2=0x%x s205=0x%02x br=%d\n",
-           mode->h_active, mode->v_active, mode->refresh_hz,
-           DpCtrl::gDp.lastMlReady, DpCtrl::gDp.lastIntr2, DpCtrl::gDp.sinkSync205,
-           DpCtrl::gDp.isBranchConverter ? 1 : 0);
+    const bool ok = DpCtrl::sendVideoLocked(*mode, false);
     IOLockUnlock(DpCtrl::gDp.lock);
-    return true;
+    return ok;
 }
 
 bool tb710fu_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
                          bool solid_black) {
-    return DpScanout::flip(iova, stride, width, height, solid_black);
+    using namespace DpCtrl;
+    if (!gDp.lock) return false;
+    IOLockLock(gDp.lock);
+    const bool ok = gDp.stage == 5 && !gDp.bistActive && outputWantedLocked() &&
+                    DpScanout::flip(iova, stride, width, height, solid_black);
+    IOLockUnlock(gDp.lock);
+    return ok;
 }
 
 bool tb710fu_dp_dpu_stop(void) {
     if (!DpCtrl::gDp.lock) return true;
     IOLockLock(DpCtrl::gDp.lock);
+    const bool active = DpScanout::isActive();
     const bool ok = DpScanout::stop();
-    if (DpCtrl::gDp.mapped && DpPhy::gPhy.linkClkOn) {
+    if (!ok) {
+        DpCtrl::gDp.stage = -6;
+        DpCtrl::gDp.lastErr = -125;
+    } else if (active && DpCtrl::gDp.mapped && DpPhy::gPhy.linkClkOn) {
         DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 1u << 8); /* PUSH_IDLE */
         DpCtrl::gDp.dpuRestarting = true;
+        if (DpCtrl::gDp.stage == 5) DpCtrl::gDp.stage = 4;
     }
     IOLockUnlock(DpCtrl::gDp.lock);
     return ok;

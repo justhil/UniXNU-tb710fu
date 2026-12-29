@@ -52,6 +52,7 @@ constexpr uint32_t kSsppSrc3Addr     = 0x020u;
 constexpr uint32_t kSsppSrcYstride0  = 0x024u;
 constexpr uint32_t kSsppSrcYstride1  = 0x028u;
 constexpr uint32_t kSsppSrcFormat    = 0x030u;
+constexpr uint32_t kSrcSolidFill     = 1u << 22; /* +0x30; bit 22 at +0x38 means DEINTERLACE */
 constexpr uint32_t kSsppUnpackPat    = 0x034u;
 constexpr uint32_t kSsppSrcOpMode    = 0x038u;
 constexpr uint32_t kSsppConstColor   = 0x03cu; /* SRC_CONSTANT_COLOR on SM8650 DPU 10.0 */
@@ -269,23 +270,20 @@ static uint32_t checkOwnership(bool dual) {
 
 static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t fullW, uint32_t h,
                         uint32_t iova, uint32_t stride, bool solidBlack) {
-    /* CRITICAL: NEVER write 0u into SSPP_SRC0_ADDR! IOVA 0x00001000 is unmapped in
-     * the shared DPU SMMU stage-1 table; any SSPP/CDP read at 0u faults gDpuCb.
-     * Always keep a valid mapped IOVA (scratchIova or the 1 GiB identity block 0x80000000). */
-    const uint32_t validIova = iova ? iova : (gScanout.safeIova ? gScanout.safeIova : 0x80000000u);
+    /* Caller must supply mapped backing even for constant fill. */
     const uint32_t sliceSize = (h << 16) | sliceW;
     wr(sspp + kSsppSrcSize, sliceSize);
     wr(sspp + kSsppSrcImgSize, (h << 16) | fullW);
     wr(sspp + kSsppSrcXy, srcX);
     wr(sspp + kSsppOutSize, sliceSize);
     wr(sspp + kSsppOutXy, 0u);
-    wr(sspp + kSsppSrc0Addr, validIova);
+    wr(sspp + kSsppSrc0Addr, iova);
     wr(sspp + kSsppSrc1Addr, 0u);
     wr(sspp + kSsppSrc2Addr, 0u);
     wr(sspp + kSsppSrc3Addr, 0u);
     wr(sspp + kSsppSrcYstride0, stride);
     wr(sspp + kSsppSrcYstride1, 0u);
-    wr(sspp + kSsppSrcFormat, gScanout.srcFmt);
+    wr(sspp + kSsppSrcFormat, gScanout.srcFmt | (solidBlack ? kSrcSolidFill : 0u));
     wr(sspp + kSsppUnpackPat, gScanout.unpackPat);
     wr(sspp + kSsppConstColor, 0u);
     wr(sspp + kSsppUbwcStatic, 0u);
@@ -312,8 +310,7 @@ static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t 
     wr(sspp + kSsppFp16Csc, 0u);
     wr(sspp + kSsppUcscCtrl, 0u);
     wr(sspp + kSsppClkCtrl, gScanout.clkCtrl);
-    const uint32_t op = solidBlack ? (gScanout.opModeBase | (1u << 22)) : gScanout.opModeBase;
-    wr(sspp + kSsppSrcOpMode, op);
+    wr(sspp + kSsppSrcOpMode, gScanout.opModeBase);
 }
 
 /* Two-stage DPU teardown (adapted from UniXNU-sheng PR #335):
@@ -336,6 +333,8 @@ static bool stop() {
     for (unsigned i = 0; i < 500u && __atomic_load_n(&gScanout.inFlip, __ATOMIC_SEQ_CST) != 0u; ++i) {
         IODelay(20);
     }
+    // Keep ownership and reject new submissions until a subsequent stop can drain.
+    if (__atomic_load_n(&gScanout.inFlip, __ATOMIC_SEQ_CST) != 0u) return false;
 
     if (!gScanout.detachSubmitted) {
         gScanout.detachSubmitted = true;
@@ -455,6 +454,8 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     const uint32_t w = m.h_active;
     const uint32_t h = m.v_active;
     if (w < 640u || h < 480u || w > 3840u || h > 2160u) return false;
+    if (!iova || (w & 1u) || stride < w * 4u || stride > 0xffffu ||
+        (uint64_t)stride * h > (32ull << 20)) return false;
     if (!ensureMapped()) return false;
 
     const bool dual = (w > 2560u);
@@ -488,10 +489,10 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     gScanout.cdpCntl    = 0u;
     gScanout.clkCtrl    = rd(kSsppVig0 + kSsppClkCtrl);
 
-    if (iova != 0u) gScanout.safeIova = iova;
-    const uint32_t effIova = iova ? iova : (gScanout.safeIova ? gScanout.safeIova : 0x80000000u);
-    const uint32_t effStride = stride ? stride : ((w * 4u + 63u) & ~63u);
-    const bool useBlack = solidBlack || (iova == 0u);
+    gScanout.safeIova = iova;
+    const uint32_t effIova = iova;
+    const uint32_t effStride = stride;
+    const bool useBlack = solidBlack;
     const uint32_t sliceW = dual ? (w / 2u) : w;
 
     wr(kIntf0 + kIntfTimingEn, 0u);
@@ -630,10 +631,15 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
     }
     const uint32_t w = width ? width : gScanout.outW;
     const uint32_t h = height ? height : gScanout.outH;
-    const bool useBlack = solidBlack || (iova == 0u);
-    if (iova != 0u) gScanout.safeIova = iova;
-    const uint32_t effIova = iova ? iova : (gScanout.safeIova ? gScanout.safeIova : 0x80000000u);
-    const uint32_t effStride = stride ? stride : ((w * 4u + 63u) & ~63u);
+    const uint32_t effIova = iova ? iova : gScanout.safeIova;
+    const uint32_t effStride = stride ? stride : gScanout.curStride;
+    if (!effIova || (!iova && !solidBlack) || w > gScanout.outW || h > gScanout.outH ||
+        (gScanout.dual && (w & 1u)) || effStride < w * 4u || effStride > 0xffffu ||
+        (uint64_t)effStride * h > (32ull << 20)) {
+        __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    const bool useBlack = solidBlack;
     const bool dual = gScanout.dual;
     const uint32_t sliceW = dual ? (w / 2u) : w;
 

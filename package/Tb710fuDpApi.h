@@ -47,6 +47,8 @@ unsigned tb710fu_dp_get_edid(uint8_t *out, unsigned cap);
 void     tb710fu_dp_get_identity(char mfg[4], uint16_t *product_id,
                                  uint8_t *width_cm, uint8_t *height_cm, char name[16]);
 
+/* Defer OUT to the DP worker: the caller can already own the IOMFB command gate. */
+void     tb710fu_dp_stream_fault(int error);
 bool     tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
                               uint32_t stride, bool solid_black);
 bool     tb710fu_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
@@ -60,7 +62,7 @@ bool     tb710fu_dp_set_sink_power(bool on);
 void     tb710fu_ext_vblank_register(void (*cb)(uint64_t absTime, uint64_t contTime, void *ctx), void *ctx);
 void     tb710fu_ext_vblank_enable(bool on);
 uint32_t tb710fu_ext_vblank_count(void);
-void     tb710fu_ext_display_stats(uint32_t out[20]);
+void     tb710fu_ext_display_stats(uint32_t out[23]);
 void     tb710fu_ext_display_publish_dt(void);
 bool     tb710fu_ext_display_is_registered(void);
 void     tb710fu_gop_note_ext_hotplug(void);
@@ -76,4 +78,28 @@ size_t   tb710fu_crash_ring_copy(char *out, size_t cap, int live) TB710FU_WEAK_I
 
 #ifdef __cplusplus
 }
+
+/* One outstanding flip on the IOMFB workloop. A returned swap is not evidence
+ * that CTL_4 has latched it. Pin both slots until latch or a confirmed stop. */
+struct Tb710fuDpPresentation {
+    int shown, pending;
+    uint32_t frame;
+    uint64_t startAbs;
+
+    void reset() { shown = pending = -1; }
+    bool submit(int slot, uint32_t iova, uint32_t stride, uint32_t w, uint32_t h,
+                bool black, uint64_t now) {
+        if (!tb710fu_dp_dpu_flip(iova, stride, w, h, black)) return false;
+        pending = slot;
+        frame = tb710fu_dp_dpu_frame_count();
+        startAbs = now;
+        return true;
+    }
+    bool latch(uint32_t current, bool flushPending) {
+        if (flushPending || current == frame) return false;
+        shown = pending;
+        pending = -1;
+        return true;
+    }
+};
 #endif

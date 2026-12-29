@@ -64,7 +64,10 @@ enum {
 
 static void sysctl_register_oid(struct sysctl_oid *) {}
 static int sysctl_handle_string(struct sysctl_oid *, void *, size_t, struct sysctl_req *) { return 0; }
-static int sysctl_handle_int(struct sysctl_oid *, void *, int, struct sysctl_req *) { return 0; }
+static int sysctl_handle_int(struct sysctl_oid *, void *value, int, struct sysctl_req *req) {
+    if (req->newptr) std::memcpy(value, req->newptr, sizeof(int));
+    return 0;
+}
 static int IOLockSleep(IOLock *, void *, int) { return 0; }
 static void IOLockWakeup(IOLock *, void *, bool) {}
 
@@ -95,8 +98,60 @@ static uint32_t &mmio32(uint64_t pa) {
     return *reinterpret_cast<uint32_t *>(p);
 }
 
+/* Model the two *different* video indications and AUX reads. Neither READY
+ * nor a scan counter is pre-seeded by initFakeRegions(). */
+namespace Wire {
+constexpr uint64_t dp = 0x0af54000ull, intf = 0x0ae35000ull;
+struct Stimulus {
+    bool enabled, noEvent, noReady, fail205, stuckEvent, train;
+    unsigned frameUs, delayUs, videoUs, pulses, resets, lastCtrl, fifo, reads205;
+} bus;
+static void onWrite() {
+    if (!bus.enabled) return;
+    if (mmio32(dp + 0x10) == 1) ++bus.resets;
+    auto &event = mmio32(dp + 0x24);
+    if (event & 2u) event = bus.stuckEvent ? 1u : 0u;
+    auto &data = mmio32(dp + 0x234), &ctrl = mmio32(dp + 0x238);
+    if (ctrl == 0x200 && ctrl != bus.lastCtrl) {
+        // Six bytes of lane/alignment status, or one byte of SINK_STATUS.
+        if (data == 0x500 || !data) {
+            if (!data) ++bus.reads205;
+            bus.fifo = data ? 0x77u : 1u;
+            mmio32(dp + 0x20) = (!data && bus.fail205) ? 0u : 8u;
+        }
+    }
+    if (bus.train) {
+        if (ctrl == 0x200 && ctrl != bus.lastCtrl) {
+            if (data == 0xf00) bus.fifo = 0x14u; // DPCD max rate HBR2
+            mmio32(dp + 0x20) = 8u;
+        }
+        if ((ctrl & 0x300) == 0x300) mmio32(dp + 0x20) = 1u << 18; // no I2C EDID
+        const auto state = mmio32(dp + 0x1004);
+        if (state == 1 || state == 2) mmio32(dp + 0x1040) = state << 3;
+    }
+    bus.lastCtrl = ctrl;
+    if (data == 0x80000001u) data = bus.fifo << 8;
+}
+static void delay(unsigned us) {
+    if (!bus.enabled) return;
+    if (mmio32(intf) & 1u) {
+        bus.delayUs += us;
+        if (bus.frameUs && bus.delayUs >= bus.frameUs) {
+            ++mmio32(intf + 0xac);
+            bus.delayUs = 0;
+        }
+    }
+    if (mmio32(dp + 0x1004) != 0x80u) { bus.videoUs = 0; return; }
+    if (!bus.videoUs) ++bus.pulses;
+    bus.videoUs += us;
+    if (!bus.noEvent && bus.videoUs >= 400u) mmio32(dp + 0x24) |= 1u;
+    if (!bus.noReady && bus.videoUs >= 3400u) mmio32(dp + 0x1040) |= 1u;
+}
+} // namespace Wire
+
 static void initFakeRegions() {
     gRegions.clear();
+    Wire::bus = {};
     gWcdWrites.clear();
     gWcdRegs.clear();
     auto add = [](uint64_t base, size_t sz) {
@@ -112,15 +167,14 @@ static void initFakeRegions() {
     add(0x00100000ULL, 0x100000u); /* GCC + TLMM stub space */
     add(0x0f100000ULL, 0x200000u); /* TLMM GPIO */
 
+    mmio32(0x15001cULL) = 1u << 16; // PHY power-good
     /* QMP DP PHY PLL lock + C_READY + PHY_STATUS */
     mmio32(0x088e8000ULL + 0x2000u + 0x1d0u) = 0x83u; /* kComCmnStatus: PLL_LOCK + bits[1:0] */
     mmio32(0x088e8000ULL + 0x2000u + 0x1f8u) = 0x01u; /* kComCReadyStatus */
     mmio32(0x088e8000ULL + 0x2a00u + 0x0e4u) = 0x03u; /* kPhyStatus: C_READY | PHY_READY */
     mmio32(0x088e8000ULL + 0x2a00u + 0x0e0u) = 0x05u; /* kPhyAuxIntStat */
 
-    /* DP0 controller version & mainlink ready */
-    mmio32(0x0af54000ULL + 0x0000u + 0x000u) = 0x10050001u;
-    mmio32(0x0af54000ULL + 0x1000u + 0x040u) = 0x09u; /* READY_FOR_VIDEO | READY_LINK */
+    mmio32(0x0af54000ULL) = 0x10050001u;
 
     /* DPU 10.0 internal 4-pipe CTL_0 (0x15000) + ABL-tuned VIG0 (0x04000) */
     mmio32(0x0ae01000ULL + 0x15000u + 0x0f4u) = 0x06u; /* INTF_1 | INTF_2 */
@@ -181,7 +235,8 @@ IOLock *IOLockAlloc() { return new IOLock(); }
 void IOLockFree(IOLock *l) { delete l; }
 void IOLockLock(IOLock *l) { if (l) l->locked++; }
 void IOLockUnlock(IOLock *l) { if (l) l->locked--; }
-void IODelay(unsigned int) {
+void IODelay(unsigned int us) {
+    Wire::delay(us);
     /* Emulate Qualcomm RCG2 UPDATE (bit 0) self-clearing & CBCR CLK_OFF (bit 31) clearing */
     if (!gRegions.empty()) {
         for (uint32_t off : {0x81bcu, 0x8170u, 0x818cu}) {
@@ -225,7 +280,7 @@ struct MmioRegion {
     IOMemoryMap *map;
     volatile uint32_t *va;
 };
-static inline void barrier() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static inline void barrier() { __atomic_thread_fence(__ATOMIC_SEQ_CST); Wire::onWrite(); }
 static bool mapMmio(MmioRegion &r, uint64_t pa, uint64_t bytes) {
     IODeviceMemory *d = IODeviceMemory::withRange(pa, bytes);
     r.map = d ? d->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
@@ -460,10 +515,15 @@ static void testDpScanout() {
      * (IOVA 0x0 is unmapped in shared DPU SMMU and poisons internal VIG0..3 reads!) */
     assert(DpScanout::flip(0u, 1920u * 4u, 1920u, 1080u, true));
     assert(mmio32(dma4 + 0x014u) == 0x18000000u);
-    assert((mmio32(dma4 + 0x038u) & (1u << 22)) != 0u);
+    assert((mmio32(dma4 + 0x030u) & (1u << 22)) != 0u);
+    assert((mmio32(dma4 + 0x038u) & (1u << 22)) == 0u);
     assert(DpScanout::start(m1080, 0x19c00000u, 1920u * 4u, true));
     assert(mmio32(dma4 + 0x014u) == 0x19c00000u);
-    assert((mmio32(dma4 + 0x038u) & (1u << 22)) != 0u);
+    assert((mmio32(dma4 + 0x030u) & (1u << 22)) != 0u);
+    assert((mmio32(dma4 + 0x038u) & (1u << 22)) == 0u);
+    assert(DpScanout::flip(0x19c00000u, 7680, 1920, 1080, false));
+    assert((mmio32(dma4 + 0x030u) & (1u << 22)) == 0u);
+    assert((mmio32(dma4 + 0x038u) & (1u << 22)) == 0u);
 
     const uint64_t ctl4 = 0x0ae01000ULL + 0x19000u;
     assert(mmio32(ctl4 + 0x0fcu) == (1u << 4));
@@ -616,6 +676,7 @@ static void testEdidStreamAndHotplug() {
     };
     auto ret = [](void *) { refCount++; };
     auto rel = [](void *) { refCount--; };
+    DpCtrl::gDp.hpdState = 1; DpCtrl::gDp.svid = 0xff01;
     int dummyCtx = 42;
     tb710fu_dp_set_hotplug_cb(cb, &dummyCtx, ret, rel);
     assert(hpCalls == 1 && hpLastPlug == 1 && refCount == 0);
@@ -630,11 +691,7 @@ static void testEdidStreamAndHotplug() {
     DpCtrl::gDp.hpdState = 0u;
     DpCtrl::gDp.retrainReq = true;
     assert(DpCtrl::gDp.hotplugNotifiedPlug);
-    const bool dpPluggedNow = (DpCtrl::gDp.svid == 0xff01u && DpCtrl::gDp.hpdState != 0u && DpCtrl::gDp.muxCtrl != 0u);
-    assert(!dpPluggedNow);
-    if (DpCtrl::gDp.retrainReq && dpPluggedNow && DpCtrl::gDp.hotplugNotifiedPlug) {
-        DpCtrl::gDp.hotplugNotifiedPlug = false;
-    }
+    assert(!tb710fu_dp_is_connected());
     bool finishDisconnect = false;
     DpCtrl::HotplugPending unplugNotify = DpCtrl::runBringupLocked(&finishDisconnect);
     assert(finishDisconnect);
@@ -753,9 +810,8 @@ static void testGopSupportStartAndExtAbiInvariants() {
     assert(gopSupp.find("tb710fu_gop_note_ext_hotplug") != std::string::npos);
     assert(gopSupp.find("thread_call_enter_delayed(gBlankBacklightCall") != std::string::npos);
     assert(gopSupp.find("thread_call_cancel(gBlankBacklightCall)") != std::string::npos);
-    /* dpWorker MUST NOT clear hotplugNotifiedPlug when dpPluggedNow is false (would swallow unplug!) */
     const std::string dpHdr = readFileText("package/Tb710fuOtg/Tb710fuDp.h");
-    assert(dpHdr.find("if (retrain && dpPluggedNow && gDp.hotplugNotifiedPlug)") != std::string::npos);
+    assert(extDisp.find("(void)tb710fu_dp_dpu_flip") == std::string::npos);
     assert(dpHdr.find("if (gDp.mapped && DpPhy::gPhy.auxReady && DpPhy::gPhy.linkClkOn)") != std::string::npos);
     assert(dpHdr.find("tb710fu_last_crash") != std::string::npos);
     /* Default eager registration so WindowServer enumerates both FBs at boot */
@@ -803,8 +859,202 @@ static void testGopSupportStartAndExtAbiInvariants() {
     printf("[PASS] testGopSupportStartAndExtAbiInvariants (slot 382, PR#332/#335, CrashRing, 16-slot SMMU)\n");
 }
 
+static void initStreamTest() {
+    if (DpCtrl::gDp.lock) IOLockFree(DpCtrl::gDp.lock);
+    initFakeRegions();
+    DpPhy::gPhy = {}; DpScanout::gScanout = {}; DpCtrl::gDp = {};
+    auto &d = DpCtrl::gDp;
+    d.lock = IOLockAlloc();
+    assert(DpPhy::initAux(false, false));
+    assert(mapMmio(d.dp, Wire::dp, 0x4000));
+    d.mapped = true; d.stage = 4; d.trainedRateMbps = 5400; d.trainedLanes = 2;
+    d.muxCtrl = 3; d.pinAssignment = 4; d.svid = 0xff01; d.hpdState = 1;
+    assert(DpPhy::configureLink(5400, 2, false));
+    Wire::bus.enabled = true;
+    Wire::bus.frameUs = 16000;
+}
+
+static void testStreamGuards() {
+    using namespace Wire;
+    const auto m = DpCtrl::makeCeaMode(16);
+    auto &d = DpCtrl::gDp;
+    auto start = [&]() { return tb710fu_dp_dpu_start(&m, 0x26000000u, 7680, true); };
+    initStreamTest();
+    bus.noReady = true;
+    assert(!start() && d.stage < 0 && d.lastErr && !DpScanout::isActive());
+    initStreamTest();
+    bus.frameUs = 0;
+    assert(!start() && d.stage < 0 && !bus.pulses);
+    initStreamTest();
+    bus.noEvent = true;
+    mmio32(dp + 0x24) = 1u; // stale completion from a previous stream
+    mmio32(dp + 0x1040) = 1u;
+    assert(!start() && d.stage < 0);
+    initStreamTest();
+    bus.stuckEvent = true;
+    mmio32(dp + 0x24) = 1u;
+    assert(!start() && d.stage < 0 && !bus.pulses);
+    initStreamTest();
+    assert(start() && d.stage == 5 && d.sinkSync205 == 1 && bus.pulses == 1);
+    assert(bus.reads205 == 1 && (d.lastMlReady & 1) && (d.lastIntr2 & 1));
+    initStreamTest();
+    d.sinkSync205 = 1; bus.fail205 = true;
+    assert(start() && !d.sinkSyncValid && d.sinkSync205 == 0xff && bus.reads205 == 1);
+    initStreamTest();
+    bus.frameUs = 33334;
+    const auto slow = DpCtrl::makeCeaMode(95);
+    assert(tb710fu_dp_dpu_start(&slow, 0x26000000u, 15360, true));
+    assert(DpScanout::frameCount() && d.stage == 5);
+    initStreamTest();
+    bus.noReady = true;
+    assert(!DpCtrl::programStreamLocked(m, true, true) && d.stage < 0 && !d.bistActive);
+    initStreamTest();
+    assert(DpCtrl::programStreamLocked(m, true, true) && d.bistActive && d.stage == 5);
+    assert(!DpScanout::isActive());
+    initStreamTest();
+    d.sinkMaxTmdsKhz = 100000u;
+    assert(!DpCtrl::programStreamLocked(m, true, true) && !bus.pulses);
+    initStreamTest();
+    assert(start());
+    DpScanout::gScanout.inFlip = 1;
+    const auto before = mmio32(dp + 0x1004);
+    assert(!tb710fu_dp_dpu_stop() && DpScanout::isActive());
+    assert(mmio32(dp + 0x1004) == before && !DpScanout::gScanout.detachSubmitted);
+    assert(!tb710fu_dp_dpu_flip(0x20000000u, 7680, 1920, 1080, false));
+    assert(!DpScanout::gScanout.liveFlips);
+    DpScanout::gScanout.inFlip = 0;
+    assert(tb710fu_dp_dpu_stop() && !DpScanout::isActive());
+    initStreamTest();
+    assert(start());
+    mmio32(intf + 0x26c) = 1;
+    bool phase2 = false;
+    DpCtrl::runBringupLocked(&phase2);
+    assert(!bus.resets && DpScanout::isActive() && DpPhy::gPhy.pixelClkOn);
+    d.stage = -3; d.hpdState = 0; d.svid = 0; d.muxCtrl = 0;
+    DpCtrl::runBringupLocked(&phase2);
+    assert(phase2 && !d.hotplugNotifiedPlug);
+    mmio32(intf + 0x26c) = 0;
+    DpCtrl::finishDisconnectHardwareLocked();
+    assert(!DpScanout::isActive() && !DpPhy::gPhy.pixelClkOn);
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testStreamGuards (video edge, first frame, sink, TPG, drain, failed retrain)\n");
+}
+
+static void testTimingGuards() {
+    auto &d = DpCtrl::gDp;
+    d = {}; d.isBranchConverter = true; d.sinkMaxTmdsKhz = 165000;
+    makeTestEdid256(d.edidRaw); d.edidLen = 256;
+    // Block 0 CVT-RB 1080p has the same rounded rate as Block 1 CTA VIC16.
+    uint8_t *x = d.edidRaw + 54;
+    x[0] = 0x1a; x[1] = 0x36; x[2] = 0x80; x[3] = 160; x[4] = 0x70;
+    x[5] = 56; x[6] = 31; x[7] = 0x40; x[8] = 48; x[9] = 32; x[10] = 0x35; x[11] = 0;
+    d.edidRaw[127] = 0;
+    for (unsigned i = 0; i < 127; ++i) d.edidRaw[127] -= d.edidRaw[i];
+    DpCtrl::collectModesForLink(2, 5400);
+    assert(d.activeModeValid && d.activeMode.pixel_clock_khz == 148500 && d.activeMode.h_blank == 280);
+    unsigned rb = 0, cea = 0, pref = 0;
+    for (unsigned i = 0; i < d.modeCount; ++i) {
+        rb += d.modes[i].pixel_clock_khz == 138500;
+        cea += d.modes[i].pixel_clock_khz == 148500;
+        pref += d.modes[i].preferred;
+    }
+    assert(rb == 1 && cea == 1 && pref == 1);
+    d.edidLen = 0; d.sinkMaxTmdsKhz = 0;
+    DpCtrl::collectModesForLink(1, 1620);
+    assert(!d.activeModeValid && d.modeCount == 0);
+    makeTestEdid256(d.edidRaw); d.edidLen = 256;
+    d.forceMode = 3;
+    DpCtrl::collectModesForLink(2, 5400);
+    assert(d.modeCount == 1 && d.activeMode.h_active == 2560 && d.activeMode.v_active == 1440);
+    d.sinkMaxTmdsKhz = 165000;
+    DpCtrl::collectModesForLink(2, 5400);
+    assert(!d.modeCount && !d.activeModeValid);
+    d.forceMode = 2;
+    DpCtrl::collectModesForLink(2, 5400);
+    assert(d.modeCount == 1 && d.activeMode.pixel_clock_khz == 74250);
+    printf("[PASS] testTimingGuards (exact timing, budget, forced modes)\n");
+}
+
+static void testSubmissionAndWork() {
+    using namespace Wire;
+    auto &d = DpCtrl::gDp;
+    initStreamTest();
+    const auto mode = DpCtrl::makeCeaMode(16);
+    assert(tb710fu_dp_dpu_start(&mode, 0x26000000u, 7680, true));
+    Tb710fuDpPresentation present = {};
+    present.reset();
+    present.shown = 0;
+    assert(!present.submit(1, 0u, 7680, 1920, 1080, false, 1u));
+    assert(present.shown == 0 && present.pending == -1 && !DpScanout::gScanout.liveFlips);
+    assert(present.submit(1, 0x20000000u, 7680, 1920, 1080, false, 2u));
+    assert(!present.latch(present.frame, false));
+    assert(!present.latch(present.frame + 1, true));
+    assert(present.shown == 0 && present.pending == 1);
+    IODelay(17000);
+    assert(present.latch(tb710fu_dp_dpu_frame_count(), tb710fu_dp_dpu_flush_pending()));
+    assert(present.shown == 1 && present.pending == -1);
+    mmio32(intf + 0xac) = 0xffffffffu;
+    assert(present.submit(-1, 0x26000000u, 7680, 1920, 1080, true, 3u));
+    IODelay(17000);
+    assert(present.latch(tb710fu_dp_dpu_frame_count(), tb710fu_dp_dpu_flush_pending()));
+    assert(present.shown == -1 && present.pending == -1);
+
+    // Exercise the actual worker body and sysctl handlers. A real OUT must
+    // precede retrain, no native IN for TPG, and no callback under gDp.lock.
+    int events = 0;
+    auto cb = [](bool plug, void *ctx) {
+        assert(DpCtrl::gDp.lock->locked == 0);
+        int &history = *static_cast<int *>(ctx);
+        history = history * 10 + (plug ? 1 : 2);
+        if (!plug) {
+            assert(DpPhy::gPhy.linkClkOn && DpPhy::gPhy.pixelClkOn);
+            assert(tb710fu_dp_dpu_stop());
+        } else if (DpCtrl::gDp.stage == 4) {
+            const auto m = DpCtrl::gDp.activeMode;
+            assert(tb710fu_dp_dpu_start(&m, 0x26000000u, m.h_active * 4u, true));
+        }
+    };
+    tb710fu_dp_set_hotplug_cb(cb, &events, nullptr, nullptr);
+    assert(events == 1);
+    int cmd = 1;
+    sysctl_req req{&cmd};
+    bus.train = true;
+    assert(!DpCtrl::dpBistSysctl(nullptr, nullptr, 0, &req));
+    DpCtrl::processWork();
+    assert(events == 12 && d.bistActive && !DpScanout::isActive() && !tb710fu_dp_is_connected());
+    cmd = 2;
+    assert(!DpCtrl::dpModeSysctl(nullptr, nullptr, 0, &req));
+    DpCtrl::processWork();
+    assert(events == 12 && d.bistActive && d.activeMode.v_active == 720);
+    cmd = 0;
+    assert(!DpCtrl::dpBistSysctl(nullptr, nullptr, 0, &req));
+    DpCtrl::processWork();
+    assert(events == 121 && !d.bistActive && d.stage == 5 && DpScanout::isActive());
+    tb710fu_dp_stream_fault(-131);
+    assert(d.workPending && !tb710fu_dp_is_connected());
+    DpCtrl::processWork();
+    assert(events == 1212 && d.stage < 0 && d.lastErr == -131 && !DpPhy::gPhy.linkClkOn);
+    cmd = 1;
+    assert(!DpCtrl::dpRetrainSysctl(nullptr, nullptr, 0, &req));
+    DpCtrl::processWork();
+    assert(events == 12121 && d.stage == 5 && !d.faultHold);
+    cmd = 4;
+    assert(!DpCtrl::dpModeSysctl(nullptr, nullptr, 0, &req));
+    DpCtrl::processWork();
+    assert(events == 121212 && d.stage == 0 && !DpScanout::isActive() && !DpPhy::gPhy.linkClkOn);
+    cmd = 5;
+    assert(DpCtrl::dpModeSysctl(nullptr, nullptr, 0, &req) == 22 && !d.workPending);
+    assert(!DpCtrl::isTmdsPort(1) && DpCtrl::isTmdsPort(2) && DpCtrl::isTmdsPort(3));
+    tb710fu_dp_clear_hotplug_cb(&events);
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testSubmissionAndWork (reject, flush, latch, wrap, TPG, replug, retry, off)\n");
+}
+
 int main() {
     testDpPhy();
+    testStreamGuards();
+    testSubmissionAndWork();
+    testTimingGuards();
     testDpScanout();
     testEdidStreamAndHotplug();
     testGopSupportStartAndExtAbiInvariants();

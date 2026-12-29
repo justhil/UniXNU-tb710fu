@@ -2082,9 +2082,8 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
                                 (DpCtrl::gDp.muxCtrl != mux_ctrl) ||
                                 (DpCtrl::gDp.svid != svid) ||
                                 (DpCtrl::gDp.pinAssignment != pin_assignment);
-    const bool changed = linkCfgChanged ||
-                         (DpCtrl::gDp.hpdState != hpd_state) ||
-                         (hpd_irq != 0u);
+    const bool newConfig = linkCfgChanged || DpCtrl::gDp.hpdState != hpd_state;
+    const bool changed = newConfig || hpd_irq != 0u;
     DpCtrl::gDp.port = port;
     DpCtrl::gDp.orientation = orientation;
     DpCtrl::gDp.muxCtrl = mux_ctrl;
@@ -2094,9 +2093,9 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
     DpCtrl::gDp.hpdIrq = hpd_irq;
     DpCtrl::gDp.altNotifyCount++;
     if (changed) {
-        if (hpd_irq != 0u || linkCfgChanged) {
-            DpCtrl::gDp.retrainReq = true;
-        }
+        /* Never let a following HPD IRQ coalesce away an unplug or mode change. */
+        if (newConfig) DpCtrl::gDp.faultHold = 0;
+        DpCtrl::gDp.retrainReq |= newConfig;
         DpCtrl::gDp.workPending = true;
         IOLockWakeup(DpCtrl::gDp.lock, &DpCtrl::gDp.workPending, false);
     }
