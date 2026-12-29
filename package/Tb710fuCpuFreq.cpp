@@ -1159,7 +1159,6 @@ void governorThread(void *, wait_result_t) {
         const uint32_t *kHotCapKHz = hotGaming ? kHotCapGameKHz : kHotCapCpuKHz;
         const uint32_t thermalTaperPm =
             computeCpuThermalTaperPm(cpuTemp, effWarmTemp, effHotTemp);
-        const unsigned downHold = screenOff ? 1u : ((mode == TbPower::Performance && fastPoll) ? 12u : (fastPoll ? 7u : 3u));
         unsigned newlyReady = 0;
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
@@ -1206,7 +1205,7 @@ void governorThread(void *, wait_result_t) {
             // On SM8650Q-AB, d1 (A720-low, cpu3..4) shares the APC1 rail with d2 (Cortex-X4).
             // When d1 is idle (< 4% busy) during 1T-3T workloads, omit interactive floors and
             // drop its EPSS vote promptly so d1 stays power-collapsed and never drags APC1.
-            const bool d1Idle = (d == 1u && busy[d] < 40u);
+            const bool d1Idle = (d == 1u && busy[d] < TbPower::cpuIdlePm);
             if (highFps && !d1Idle) {
                 while (want + 1 < l.count && l.khz[want] < framePolicy.cpuFloorKHz[d]) {
                     ++want;
@@ -1225,7 +1224,7 @@ void governorThread(void *, wait_result_t) {
             const unsigned peerFloor = activity[d].update(
                 mode, d, busy[d], peerReady,
                 !screenOff, thermalTaperPm > 0u || cpuTemp <= 0);
-            if (d > 0 && !d1Idle && activity[d].quietTicks < (fastPoll ? TbPower::cpuQuietFastTicks : 6u)) {
+            if (activity[d].holdFloor(d, busy[d], screenOff, fastPoll)) {
                 while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
             }
             static constexpr uint32_t kScreenOffCapKHz[kDomains] = {
@@ -1248,7 +1247,7 @@ void governorThread(void *, wait_result_t) {
                 down[d] = 0;
             } else if (want < cur[d]) {
                 const bool overCap = l.khz[cur[d]] > cap;
-                const unsigned effDownHold = d1Idle ? 2u : downHold;
+                const unsigned effDownHold = TbPower::cpuDownHold(mode, screenOff, fastPoll, d1Idle);
                 if (overCap || ++down[d] >= effDownHold) {
                     // During active framing, step down gradually to avoid sawtooth frame jitter.
                     const unsigned next = (!overCap && !d1Idle && framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
