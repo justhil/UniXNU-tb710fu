@@ -5,7 +5,7 @@
  *   - 2-lane USB3+DP Combo Docks (HDMI/DP hubs, Pin D/F, mux=3)
  *   - 4-lane DP-only Direct Cables (USB-C to DP / USB-C monitors, Pin C/E, mux=2)
  *
- * Exports real multi-block EDID, filtered monitor modes, SM8650 widebus (2 px/clk)
+ * Exports real multi-block EDID, filtered monitor modes, SM8650 single-pixel and widebus
  * DP stream programming, mode-switch link retrain (for HDMI dock bridges), and
  * hotplug notifications to the native macOS external display driver
  * (Tb710fuExternalDisplay under /arm-io/dispext0).
@@ -121,7 +121,7 @@ struct State {
     bool bistActive;
     bool disabled;
     bool dpuRestarting;
-    int forceMode; /* 0=auto, 1=CTA 1080p60, 2=CTA 720p60, 3=EDID 1440p60, 4=off */
+    int forceMode; /* 0=auto, 1/2=wide 1080/720p60, 3=1440p60, 4=off, 11/12=dock 1080/720p60 */
     int faultHold; /* Keep a failed output offline until a new cable or explicit retry. */
     uint32_t streamAttempt;
     bool firstFrame;
@@ -426,11 +426,22 @@ static bool sameTiming(const Tb710fuDpTiming &a, const Tb710fuDpTiming &b) {
            a.h_sync_neg == b.h_sync_neg && a.v_sync_neg == b.v_sync_neg;
 }
 
+/* The working P276MV capture used the full pixel clock on a two-lane
+ * HBR2 converter. Do not change native DP, DP-only pins, fallback link
+ * rates, or CVT timings that happen to have the same resolution. */
+static bool singlePixelDock(const Tb710fuDpTiming &m) {
+    return gDp.isBranchConverter && gDp.muxCtrl == 3u &&
+           (gDp.pinAssignment == 4u || gDp.pinAssignment == 6u) &&
+           gDp.trainedLanes == 2u && gDp.trainedRateMbps == 5400u &&
+           (gDp.forceMode == 0 || gDp.forceMode == 11 || gDp.forceMode == 12) &&
+           (sameTiming(m, makeCeaMode(16)) || sameTiming(m, makeCeaMode(4)));
+}
+
 static bool matchesSelection(const Tb710fuDpTiming &m) {
     switch (gDp.forceMode) {
     case 0: return true;
-    case 1: return sameTiming(m, makeCeaMode(16));
-    case 2: return sameTiming(m, makeCeaMode(4));
+    case 1: case 11: return sameTiming(m, makeCeaMode(16));
+    case 2: case 12: return sameTiming(m, makeCeaMode(4));
     case 3: return m.h_active == 2560 && m.v_active == 1440 && m.refresh_hz == 60;
     default: return false;
     }
@@ -893,25 +904,39 @@ static bool linkStillLockedLocked() {
     return crDone(st, gDp.trainedLanes) && eqDone(st, gDp.trainedLanes);
 }
 
-/* Program SM8650 widebus (2 px/clk) DP pixel clock, MSA, TU, and P0 registers.
+/* Program SM8650 DP pixel clock, MSA, TU, and P0 registers.
  * When sendVideo is false, caller brings up DPU INTF_0 first and then pulses 0 -> 0x80. */
 static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool sendVideo) {
     if (DpScanout::isActive() || !gDp.mapped || !DpPhy::gPhy.linkClkOn) return false;
     beginStreamAttemptLocked();
     if (!matchesSelection(m) || !modeFitsBudget(m, gDp.trainedLanes, gDp.trainedRateMbps))
         return failStreamLocked(-126);
-    /* SM8650 widebus = 1 -> DPU INTF_0 and DP P0 run at pixel_clock_khz / 2 */
-    if (!DpPhy::configurePixelClock(m.pixel_clock_khz / 2u, gDp.trainedRateMbps))
+    const bool single = singlePixelDock(m);
+    const uint32_t interfaceKhz = single ? m.pixel_clock_khz : m.pixel_clock_khz / 2u;
+    uint32_t pixM = 0u, pixN = 0u;
+    if (!DpPhy::configurePixelClock(interfaceKhz, gDp.trainedRateMbps, &pixM, &pixN, single))
         return failStreamLocked(-120);
     wr(kP0 + kRegDscDto, 0u);
 
     /* Re-apply source format after the pixel clock has been enabled. */
     configureSource(gDp.trainedLanes, gDp.enhancedFraming);
 
-    /* Exact SM8650 MVID / NVID (uses FULL pixel_clock_khz, NOT widebus-halved pixel0_clk) */
-    const uint32_t lclkKhz = gDp.trainedRateMbps * 100u; /* symbol rate in kHz */
-    const uint32_t nvid = 0x8000u;
-    const uint32_t mvid = (uint32_t)(((uint64_t)m.pixel_clock_khz * nvid + (lclkKhz / 2u)) / lclkKhz);
+    /* Select SDE peripheral flush before the single-pixel MSA update. */
+    uint32_t ml = rd(kLink + kRegMainlinkCtrl) & ~(3u << 23);
+    ml |= 1u | (1u << 25);
+    if (single) wr(kLink + kRegMainlinkCtrl, ml | (3u << 23));
+
+    const uint32_t lclkKhz = gDp.trainedRateMbps * 100u;
+    uint32_t nvid = 0x8000u;
+    uint32_t mvid = (uint32_t)(((uint64_t)m.pixel_clock_khz * nvid + lclkKhz / 2u) / lclkKhz);
+    if (single) {
+        /* HBR2 VCO_DIV / link = 1350/540 = 5/2. Scale both terms together
+         * as in the known-good dock stream, without rounding the pixel ratio. */
+        if (!pixN || pixN > 0x8000u) return failStreamLocked(-120);
+        const uint32_t scale = 0x8000u / pixN;
+        mvid = pixM * 5u * scale;
+        nvid = pixN * 2u * scale;
+    }
     wr(kLink + kRegSwMvid, mvid);
     wr(kLink + kRegSwNvid, nvid);
 
@@ -965,9 +990,12 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
             vb2 = 1u | (validLower << 1) | (bestU << 16) | (bestL << 20);
         }
     }
-    uint32_t delayStart = (tuSize > validUpper ? (tuSize - validUpper) : 0u) + 8u;
+    /* On the dock the FIFO margin is eight *pixel* periods in link clocks. */
+    const uint32_t margin = single
+        ? (8u * lclkKhz + m.pixel_clock_khz - 1u) / m.pixel_clock_khz : 8u;
+    uint32_t delayStart = (tuSize > validUpper ? (tuSize - validUpper) : 0u) + margin;
     if (delayStart < 16u) delayStart = 16u;
-    const uint64_t hBlankLink = ((uint64_t)m.h_blank * lclkKhz) / m.pixel_clock_khz;
+    const uint64_t hBlankLink = ((uint64_t)(single ? hBack : m.h_blank) * lclkKhz) / m.pixel_clock_khz;
     if (hBlankLink > 8u && delayStart > hBlankLink - 4u) {
         delayStart = (uint32_t)(hBlankLink - 4u);
     }
@@ -976,25 +1004,26 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
     wr(kLink + kRegTu, tuSize - 1u);
     wr(kLink + kRegValidBoundary2, vb2);
 
-    /* SM8650 widebus P0 setup: STREAM_CFG + DATABUS_WIDEN (BIT(4)) + P0 path enable (0x100) */
-    wr(kP0 + kRegStreamCfg, (rd(kLink + kRegMainlinkCtrl) >> 8) & 1u);
-    wr(kP0 + kRegIntfConfig, rd(kP0 + kRegIntfConfig) | (1u << 4));
-
+    /* Clear both timing sources while the pixel and link clocks are live. */
+    wr(kP0 + kRegTimingEngineEn, 0u);
+    wr(kP0 + kRegTpgMainCtrl, 0u);
+    wr(kP0 + kRegBistEnable, 0u);
+    wr(kLink + kRegStateCtrl, 0u);
+    wr(kP0 + kRegStreamCfg, (ml >> 8) & 1u);
+    const uint32_t intf = rd(kP0 + kRegIntfConfig) & ~(1u << 4);
+    wr(kP0 + kRegIntfConfig, intf | (single ? 0u : (1u << 4)));
+    const uint32_t engine = single ? 0u : 0x100u;
     if (enableTpg) {
-        const uint32_t tpgHAct = m.h_active / 2u;
-        const uint32_t tpgHTot = tpgHAct + hBack + m.h_sync_width + m.h_front_porch;
-        const uint32_t hsyncEndX = tpgHTot - m.h_front_porch - 1u;
-        const uint32_t dispVStart = vStart * tpgHTot + hStart;
-        const uint32_t dispVEnd = (vStart + m.v_active) * tpgHTot - m.h_front_porch - 1u;
-        wr(kP0 + kRegIntfHsyncCtl, (tpgHTot << 16) | m.h_sync_width);
-        wr(kP0 + kRegIntfVsyncPerF0, vTotal * tpgHTot);
-        wr(kP0 + kRegIntfVsyncPwF0, (uint32_t)m.v_sync_width * tpgHTot);
+        const auto t = DpScanout::intfTiming(m, single);
+        wr(kP0 + kRegIntfHsyncCtl, (t.total << 16) | t.sync);
+        wr(kP0 + kRegIntfVsyncPerF0, vTotal * t.total);
+        wr(kP0 + kRegIntfVsyncPwF0, (uint32_t)m.v_sync_width * t.total);
         wr(kP0 + kRegIntfVsyncPerF1, 0u);
         wr(kP0 + kRegIntfVsyncPwF1, 0u);
-        wr(kP0 + kRegIntfDispHctl, (hsyncEndX << 16) | hStart);
+        wr(kP0 + kRegIntfDispHctl, t.hctl);
         wr(kP0 + kRegIntfActHctl, 0u);
-        wr(kP0 + kRegIntfDispVStartF0, dispVStart);
-        wr(kP0 + kRegIntfDispVEndF0, dispVEnd);
+        wr(kP0 + kRegIntfDispVStartF0, t.vStart);
+        wr(kP0 + kRegIntfDispVEndF0, t.vEnd);
         wr(kP0 + kRegIntfDispVStartF1, 0u);
         wr(kP0 + kRegIntfDispVEndF1, 0u);
         wr(kP0 + kRegIntfActVStartF0, 0u);
@@ -1005,20 +1034,18 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
         wr(kP0 + kRegTpgMainCtrl, 0x100u);
         wr(kP0 + kRegTpgVideoCfg, 0x05u);
         wr(kP0 + kRegBistEnable, 1u);
-        wr(kP0 + kRegTimingEngineEn, rd(kP0 + kRegTimingEngineEn) | 0x101u);
+        wr(kP0 + kRegTimingEngineEn, engine | 1u);
     } else {
-        wr(kP0 + kRegTpgMainCtrl, 0u);
-        wr(kP0 + kRegBistEnable, 0u);
-        wr(kP0 + kRegTimingEngineEn, (rd(kP0 + kRegTimingEngineEn) & ~1u) | 0x100u);
+        wr(kP0 + kRegTimingEngineEn, engine);
         gDp.bistActive = false;
     }
 
-    uint32_t ml = rd(kLink + kRegMainlinkCtrl);
-    ml &= ~(3u << 23);
-    wr(kLink + kRegMainlinkCtrl, ml | 1u | (1u << 25));
-    DpPhy::pulseStreamMisr();
-    wr(kLink + kRegMisrCtrl, 0x501u);
-    wr(kLink + kRegSrcCrcCtrl, 0x101u);
+    if (!single) {
+        wr(kLink + kRegMainlinkCtrl, ml);
+        DpPhy::pulseStreamMisr();
+        wr(kLink + kRegMisrCtrl, 0x501u);
+        wr(kLink + kRegSrcCrcCtrl, 0x101u);
+    }
 
     return !sendVideo || sendVideoLocked(m, enableTpg);
 }
@@ -1458,7 +1485,7 @@ static int dpModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
     IOLockUnlock(gDp.lock);
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
-    if (val < 0 || val > 4) return 22;
+    if ((val < 0 || val > 4) && val != 11 && val != 12) return 22;
     IOLockLock(gDp.lock);
     gDp.forceMode = val;
     gDp.faultHold = 0;
@@ -1468,6 +1495,20 @@ static int dpModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
     IOLockWakeup(gDp.lock, &gDp.workPending, false);
     IOLockUnlock(gDp.lock);
     return 0;
+}
+
+/* Read the generator actually driving this stream, not the requested MSA.
+ * The worker clears stage before OUT, while old mappings can still exist. */
+static void readStreamPeriodsLocked(uint32_t &line, uint32_t &frame) {
+    line = frame = 0u;
+    if (gDp.stage != 5 || !gDp.mapped || !DpPhy::gPhy.linkClkOn || !DpPhy::gPhy.pixelClkOn) return;
+    if (gDp.bistActive) {
+        line = rd(kP0 + kRegIntfHsyncCtl) >> 16;
+        frame = rd(kP0 + kRegIntfVsyncPerF0);
+    } else if (DpScanout::gScanout.mapped && DpScanout::isActive() && !DpScanout::isStopping()) {
+        line = DpScanout::rd(DpScanout::kIntf0 + DpScanout::kIntfHsyncCtl) >> 16;
+        frame = DpScanout::rd(DpScanout::kIntf0 + DpScanout::kIntfVsyncPerF0);
+    }
 }
 
 static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
@@ -1489,13 +1530,15 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
         const uint32_t p0Tcfg = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegTpgVideoCfg) : 0u;
         const uint32_t p0Dto  = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegDscDto) : 0u;
         const uint32_t p0Sc   = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegStreamCfg) : 0u;
+        uint32_t line, frame;
+        readStreamPeriodsLocked(line, frame);
         snprintf(buf, sizeof(buf),
                  "fm=%d mode=(%u,%u,%u,%u %u,%u,%u,%u hn=%u vn=%u) "
                  "dpcd=(ds=%02x.%02x.%02x.%02x ri=%02x pwr=%02x lcfg=%02x.%02x.%02x/%02x.%02x "
                  "post=%02x.%02x.%02x.%02x.%02x.%02x.%02x.%02x) "
                  "lnk=(mc=%x sc=%x cc=%x m=%u n=%u tot=%x st=%x swp=%x act=%x misc=%x vb=%x vb2=%x lm=%x mr=%x tu=%x) "
                  "p0=(bist=%x te=%x ic=%x tpg=%x tcfg=%x dto=%x sc=%x) "
-                 "ahb=(cc=%x ca=%x i1=%x i2=%x) "
+                 "period=(line=%u frame=%u) ahb=(cc=%x ca=%x i1=%x i2=%x) "
                  "cc=(p0=%x/%x m=%u n=%x d=%x cb=%x l=%x/%x div=%x lcb=%x icb=%x acb=%x)",
                  gDp.forceMode,
                  gDp.activeMode.h_active, gDp.activeMode.h_blank, gDp.activeMode.h_front_porch, gDp.activeMode.h_sync_width,
@@ -1511,7 +1554,7 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
                  rd(kLink + kRegMisc1Misc0), rd(kLink + kRegValidBoundary),
                  rd(kLink + kRegValidBoundary2), rd(kLink + kRegLaneMapping),
                  rd(kLink + kRegMainlinkReady), rd(kLink + kRegTu),
-                 p0Bist, p0Te, p0Ic, p0Tpg, p0Tcfg, p0Dto, p0Sc,
+                 p0Bist, p0Te, p0Ic, p0Tpg, p0Tcfg, p0Dto, p0Sc, line, frame,
                  rd(kAhb + kRegClkCtrl), rd(kAhb + kRegClkActive),
                  rd(kAhb + kRegIntrStatus), rd(kAhb + kRegIntrStatus2),
                  c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]);
@@ -1801,7 +1844,7 @@ bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
         IOLockUnlock(DpCtrl::gDp.lock);
         return false;
     }
-    if (!DpScanout::start(*mode, iova, stride, solid_black)) {
+    if (!DpScanout::start(*mode, iova, stride, solid_black, DpCtrl::singlePixelDock(*mode))) {
         DpCtrl::failStreamLocked(-127);
         IOLockUnlock(DpCtrl::gDp.lock);
         return false;

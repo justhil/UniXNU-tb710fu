@@ -4,7 +4,7 @@
  * Uses strictly non-overlapping DPU blocks from the internal 4-pipe dual-DSI panel:
  *   Internal 4-pipe panel: CTL_0, LM_0..3 (0x44000..0x47000), PP_0..3 (0x69000..0x6c000),
  *                          INTF_1/2 (0x35000/0x36000), VIG0..3 / DMA0..1.
- *   External DP0:          CTL_4 (0x19000), INTF_0 (0x34000, widebus 2 px/clk),
+ *   External DP0:          CTL_4 (0x19000), INTF_0 (0x34000, 1 or 2 px/clk),
  *                          Single-pipe (w <= 2560): SSPP_DMA4 (0x2c000) -> LM_4 (0x48000) -> PP_4 (0x6d000).
  *                          Dual-pipe   (w >  2560): SSPP_DMA4+DMA5 (0x2c000/0x2e000) -> LM_4+LM_5 (0x48000/0x49000)
  *                                                   -> PP_4+PP_5 (0x6d000/0x6e000) -> MERGE_3D_2 (0x50000) -> INTF_0.
@@ -134,7 +134,7 @@ constexpr uint32_t kLayerBitLm4      = 1u << 4;
 constexpr uint32_t kLayerBitLm5      = 1u << 5;
 constexpr uint32_t kMerge3d2Bit      = 1u << 2;
 
-/* INTF_0 registers (SM8650 widebus = 2 px/clk) */
+/* INTF_0 registers (interface clock domain) */
 constexpr uint32_t kIntfTimingEn     = 0x000u;
 constexpr uint32_t kIntfConfig       = 0x004u;
 constexpr uint32_t kIntfHsyncCtl     = 0x008u;
@@ -450,10 +450,32 @@ static bool stop() {
     return true;
 }
 
-static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool solidBlack) {
+/* DP MSA is in pixels; both timing generators count interface clocks. Keep
+ * their porches in the same units as active video, including in TPG mode. */
+struct IntfTiming {
+    uint32_t total, sync, hctl, vStart, vEnd;
+};
+
+static IntfTiming intfTiming(const Tb710fuDpTiming &m, bool singlePixel) {
+    const uint32_t ppc = singlePixel ? 1u : 2u;
+    const uint32_t active = m.h_active / ppc;
+    const uint32_t front = m.h_front_porch / ppc;
+    const uint32_t sync = m.h_sync_width / ppc;
+    const uint32_t blank = m.h_blank / ppc;
+    const uint32_t start = blank - front;
+    const uint32_t total = active + blank;
+    const uint32_t vStart = m.v_blank - m.v_front_porch;
+    return {total, sync, ((start + active - 1u) << 16) | start,
+            vStart * total + start, (vStart + m.v_active) * total - front - 1u};
+}
+
+static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool solidBlack,
+                  bool singlePixel = false) {
     const uint32_t w = m.h_active;
     const uint32_t h = m.v_active;
     if (w < 640u || h < 480u || w > 3840u || h > 2160u) return false;
+    if (m.h_blank <= m.h_front_porch + m.h_sync_width ||
+        m.v_blank <= m.v_front_porch + m.v_sync_width) return false;
     if (!iova || (w & 1u) || stride < w * 4u || stride > 0xffffu ||
         (uint64_t)stride * h > (32ull << 20)) return false;
     if (!ensureMapped()) return false;
@@ -525,45 +547,32 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     if (dual) wr(kPp5 + kPpDitherEn, 0u);
     wr(kMerge3d2 + kMerge3dMode, dual ? 3u : 0u);
 
-    /* 4. Program INTF_0 (SM8650 widebus = 2 px/clk) */
-    const uint32_t hAct = w / 2u;
-    const uint32_t hFp  = m.h_front_porch / 2u;
-    const uint32_t hSw  = m.h_sync_width / 2u;
-    const uint32_t hBlankHalf = m.h_blank / 2u;
-    const uint32_t hBp  = (hBlankHalf > hFp + hSw) ? (hBlankHalf - hFp - hSw) : 8u;
-    const uint32_t hTotal = hAct + hFp + hSw + hBp;
-    const uint32_t vTotal = (uint32_t)m.v_active + (uint32_t)m.v_blank;
-    const uint32_t vBp = (m.v_blank > m.v_front_porch + m.v_sync_width)
-        ? ((uint32_t)m.v_blank - m.v_front_porch - m.v_sync_width) : 4u;
-
-    const uint32_t hStart = hSw + hBp;
-    const uint32_t hEnd   = hStart + hAct - 1u;
-    const uint32_t dispVStart = ((uint32_t)m.v_sync_width + vBp) * hTotal + hStart;
-    const uint32_t dispVEnd   = (vTotal - m.v_front_porch) * hTotal - hFp - 1u;
-    const uint32_t actVStart  = dispVStart;
-    const uint32_t actVEnd    = actVStart + h * hTotal - 1u;
-    const uint32_t dispHctl   = (hEnd << 16) | hStart;
+    /* 4. Program INTF_0 from the same line timing as P0. */
+    const auto t = intfTiming(m, singlePixel);
+    const uint32_t vTotal = (uint32_t)m.v_active + m.v_blank;
+    const uint32_t actVEnd = singlePixel ? t.vEnd : t.vStart + h * t.total - 1u;
     const uint32_t polCtl     = ((uint32_t)(m.v_sync_neg & 1u) << 1) | (uint32_t)(m.h_sync_neg & 1u);
 
     wr(kIntf0 + kIntfMux, 0x000f0004u); /* PINGPONG_4 -> INTF_0 */
-    wr(kIntf0 + kIntfHsyncCtl, (hTotal << 16) | hSw);
-    wr(kIntf0 + kIntfVsyncPerF0, vTotal * hTotal);
-    wr(kIntf0 + kIntfVsyncPwF0, (uint32_t)m.v_sync_width * hTotal);
-    wr(kIntf0 + kIntfDispHctl, dispHctl);
-    wr(kIntf0 + kIntfDispVStartF0, dispVStart);
-    wr(kIntf0 + kIntfDispVEndF0, dispVEnd);
-    wr(kIntf0 + kIntfActHctl, dispHctl);
-    wr(kIntf0 + kIntfActVStartF0, actVStart);
+    wr(kIntf0 + kIntfHsyncCtl, (t.total << 16) | t.sync);
+    wr(kIntf0 + kIntfVsyncPerF0, vTotal * t.total);
+    wr(kIntf0 + kIntfVsyncPwF0, (uint32_t)m.v_sync_width * t.total);
+    wr(kIntf0 + kIntfDispHctl, t.hctl);
+    wr(kIntf0 + kIntfDispVStartF0, t.vStart);
+    wr(kIntf0 + kIntfDispVEndF0, t.vEnd);
+    wr(kIntf0 + kIntfActHctl, t.hctl);
+    wr(kIntf0 + kIntfActVStartF0, t.vStart);
     wr(kIntf0 + kIntfActVEndF0, actVEnd);
     wr(kIntf0 + kIntfBorderColor, 0u);
     wr(kIntf0 + kIntfUnderflowClr, 0u);
     wr(kIntf0 + kIntfHsyncSkew, 0u);
     wr(kIntf0 + kIntfPolarityCtl, polCtl);
     wr(kIntf0 + kIntfFrameLineEn, 3u);
-    wr(kIntf0 + kIntfConfig, (1u << 23) | (1u << 29) | (1u << 30));
-    wr(kIntf0 + kIntfPanelFormat, 0x2100u);
-    wr(kIntf0 + kIntfConfig2, 0x01000011u); /* BIT(24) | DATA_HCTL_EN | DATABUS_WIDEN */
-    wr(kIntf0 + kIntfDispDataHctl, dispHctl);
+    const uint32_t activeHv = (1u << 29) | (1u << 30);
+    wr(kIntf0 + kIntfConfig, activeHv | (singlePixel ? 0u : (1u << 23)));
+    wr(kIntf0 + kIntfPanelFormat, singlePixel ? 0x213fu : 0x2100u);
+    wr(kIntf0 + kIntfConfig2, singlePixel ? 0x10u : 0x01000011u);
+    wr(kIntf0 + kIntfDispDataHctl, t.hctl);
     wr(kIntf0 + kIntfActDataHctl, 0u);
 
     /* 5. Program CTL_4 active path & flush (exact SM8650 DPU 10.0 register set) */

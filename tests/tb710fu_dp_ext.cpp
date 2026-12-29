@@ -912,6 +912,113 @@ static void initStreamTest() {
     Wire::bus.frameUs = 16000;
 }
 
+// P276MV via the two-lane TMDS dock. 720p values are the v23.10 live
+// DP/clock readback; 1080p uses the same HBR2 equations with CTA VIC 16.
+static void testDockTiming() {
+    using namespace Wire;
+    auto &d = DpCtrl::gDp;
+    const auto p0 = dp + 0x2000, link = dp + 0x1000;
+    for (unsigned vic : {4u, 16u}) {
+        const auto m = DpCtrl::makeCeaMode(vic);
+        const bool hd = vic == 4;
+        const unsigned total = hd ? 1650 : 2200, lines = hd ? 750 : 1125;
+        const unsigned start = hd ? 260 : 192, pulse = hd ? 40 : 44;
+        for (bool single : {false, true}) {
+            const unsigned div = single ? 1u : 2u;
+            const unsigned clocks = total / div, fp = (hd ? 110 : 88) / div;
+            const unsigned sync = (clocks << 16) | (pulse / div);
+            const unsigned hctl = ((clocks - fp - 1) << 16) | (start / div);
+            const unsigned vstart = (hd ? 25 : 41) * clocks + start / div;
+            const unsigned vend = (lines - (hd ? 5 : 4)) * clocks - fp - 1;
+            for (bool tpg : {true, false}) {
+                initStreamTest();
+                bus.train = true;
+                d.isBranchConverter = d.enhancedFraming = true;
+                int cmd = (hd ? 2 : 1) + (single ? 10 : 0);
+                sysctl_req req{&cmd};
+                assert(!DpCtrl::dpModeSysctl(nullptr, nullptr, 0, &req));
+                DpCtrl::collectModesForLink(2, 5400);
+                assert(d.modeCount == 1 && DpCtrl::sameTiming(m, d.activeMode));
+                // Start with the opposite bus selected. No stale WIDEN/FLUSH bits.
+                mmio32(p0 + 0x14) = single ? 0x10u : 0u;
+                mmio32(p0 + 0x10) = single ? 0x100u : 0u;
+                mmio32(link) = single ? 0x2000001u : 0x3800001u;
+                if (tpg) {
+                    assert(DpCtrl::programStreamLocked(m, true, true));
+                    assert(mmio32(p0 + 0x18) == sync && mmio32(p0 + 0x1c) == clocks * lines);
+                    assert(mmio32(p0 + 0x4c) == hctl && mmio32(p0 + 0x2c) == vstart);
+                    assert(mmio32(p0 + 0x34) == vend && !DpScanout::isActive());
+                } else {
+                    assert(tb710fu_dp_dpu_start(&m, 0x26000000u, m.h_active * 4u, true));
+                    assert(mmio32(intf + 8) == sync && mmio32(intf + 12) == clocks * lines);
+                    assert(mmio32(intf + 0x3c) == hctl && mmio32(intf + 0x1c) == vstart);
+                    assert(mmio32(intf + 0x24) == vend);
+                    assert(mmio32(intf + 0x60) == (single ? 0x10u : 0x01000011u));
+                    assert(mmio32(intf + 0x90) == (single ? 0x213fu : 0x2100u));
+                    if (single) assert(mmio32(intf + 0x34) == vend);
+                }
+                assert(mmio32(link + 0x1c) == ((lines << 16) | total));
+                assert(mmio32(link + 0x20) == (((hd ? 25u : 41u) << 16) | start));
+                assert(mmio32(link + 0x28) == ((uint32_t(m.v_active) << 16) | m.h_active));
+                assert(mmio32(link) == (single ? 0x3800001u : 0x2000001u));
+                assert(mmio32(p0 + 0x10) == ((single ? 0u : 0x100u) | unsigned(tpg)));
+                assert(mmio32(p0 + 0x14) == (single ? 0u : 0x10u));
+                assert(mmio32(0x0af08190) == (single ? 0x2201u : 0x2200u));
+                const unsigned den = (hd ? 200u : 100u) * div;
+                assert(mmio32(0x0af08194) == 11u && mmio32(0x0af08198) == (0xffffu ^ (den - 11u)));
+                assert(mmio32(0x0af0819c) == (0xffffu ^ den));
+                assert(1350000000ull * 11 == uint64_t(den) * clocks * lines * 60u);
+                if (single) {
+                    assert(mmio32(link + 0x10) == (hd ? 8965u : 17985u));
+                    assert(mmio32(link + 0x18) == (hd ? 65200u : 65400u));
+                    assert(mmio32(link + 0x30) == (hd ? 0x6d000eu : 0x43001bu));
+                    assert(mmio32(link + 0x34) == (hd ? 0x41001bu : 0x320035u));
+                    assert(uint64_t(mmio32(link + 0x10)) * 540000 == uint64_t(mmio32(link + 0x18)) * m.pixel_clock_khz);
+                }
+                assert(d.stage == 5 && bus.pulses == 1 && d.bistActive == tpg);
+                uint32_t line, frame;
+                DpCtrl::readStreamPeriodsLocked(line, frame);
+                assert(line == clocks && frame == clocks * lines);
+                // Verify the diagnostic reads MMIO, not the active mode struct.
+                mmio32(tpg ? p0 + 0x1c : intf + 12) += 1u;
+                DpCtrl::readStreamPeriodsLocked(line, frame);
+                assert(frame == clocks * lines + 1u);
+                assert(DpCtrl::finishDisconnectHardwareLocked() && !bus.droppedLive);
+                DpCtrl::readStreamPeriodsLocked(line, frame);
+                assert(!line && !frame);
+            }
+        }
+    }
+    for (unsigned i = 0; i < 10; ++i) {
+        initStreamTest();
+        d.isBranchConverter = i != 1;
+        if (i == 2) d.trainedLanes = 4;
+        if (i == 3) d.trainedRateMbps = 2700;
+        if (i == 4) d.muxCtrl = 2;
+        auto m = DpCtrl::makeCeaMode(i == 5 ? 63 : 16);
+        if (i == 6) ++m.h_front_porch;
+        if (i == 7) d.pinAssignment = 5;
+        if (i == 8) d.pinAssignment = 6;
+        if (i == 9) m = DpCtrl::makeCeaMode(4);
+        assert(DpCtrl::programStreamLocked(m, false, false));
+        const bool single = i == 0 || i == 8 || i == 9;
+        assert(mmio32(p0 + 0x14) == (single ? 0u : 0x10u));
+        assert(DpCtrl::finishDisconnectHardwareLocked());
+    }
+    initStreamTest();
+    for (int invalid : {-1, 5, 10, 13}) {
+        sysctl_req req{&invalid};
+        assert(DpCtrl::dpModeSysctl(nullptr, nullptr, 0, &req) == 22);
+        assert(!d.workPending && !d.forceMode);
+    }
+    d.isBranchConverter = true; d.forceMode = 12; bus.noReady = true;
+    assert(!DpCtrl::programStreamLocked(DpCtrl::makeCeaMode(4), true, true));
+    assert(d.lastErr == -124 && !d.bistActive && !mmio32(p0 + 0x10));
+    assert(DpCtrl::finishDisconnectHardwareLocked());
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testDockTiming (CTA single/wide, P0 vs INTF0, matched clocks, HBR2 guard)\n");
+}
+
 static void testLinkRetrain() {
     using namespace Wire;
     auto &d = DpCtrl::gDp;
@@ -1188,6 +1295,7 @@ static void testSubmissionAndWork() {
 
 int main() {
     testDpPhy();
+    testDockTiming();
     testStreamGuards();
     testLinkRetrain();
     testValidatedSwapSource();

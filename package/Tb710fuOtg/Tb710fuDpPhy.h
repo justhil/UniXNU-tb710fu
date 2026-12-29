@@ -505,16 +505,18 @@ static void rationalBestApprox(uint64_t num, uint64_t den, uint64_t maxNum, uint
 }
 
 static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps,
-                                uint32_t *outM = nullptr, uint32_t *outN = nullptr) {
+                                uint32_t *outM = nullptr, uint32_t *outN = nullptr,
+                                bool singlePixel = false) {
     if (!gPhy.mapped || !gPhy.pllReady || !pixelKhz) return false;
     /* VCO_DIV output frequency in kHz:
      * RBR 1620 -> /2 = 810000 kHz, HBR/HBR2/HBR3 -> 1350000 kHz.
-     * Caller passes pixel_clock_khz / 2 for SM8650 widebus (2 px/clk). */
+     * pixelKhz is the interface clock, not necessarily the MSA pixel rate. */
     const uint32_t parentKhz = (linkRateMbps == 1620u) ? 810000u : 1350000u;
     uint64_t m = 1, n = 1;
     rationalBestApprox(pixelKhz, parentKhz, 0xffffu, 0xffffu, &m, &n);
     if (m > n) m = n;
-    uint32_t cfg = (2u << 8) | 0u; /* src_sel = 2 (VCO_DIV_CLK), hid_div = 0 (/1) */
+    /* Match the single-pixel dock capture (HID=1, unity); widebus used bypass. */
+    uint32_t cfg = (2u << 8) | (singlePixel ? 1u : 0u);
     if (m != n) {
         cfg |= (2u << 12); /* DUAL_EDGE MND mode */
         wr(gPhy.dispCc, kDispCcDptx0Pixel0M, (uint32_t)(m & 0xffffu));
