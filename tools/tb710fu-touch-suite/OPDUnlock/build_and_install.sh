@@ -23,15 +23,14 @@ done
 BUNDLE="$OUT_DIR/OPDUnlockPlugin.bundle"
 
 unset SDKROOT
-if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
-  export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-fi
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
-TOOLCHAIN="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain"
+# Respect DEVELOPER_DIR/xcode-select, including versioned Xcode bundles.
+SWIFTC="$(xcrun --sdk macosx --find swiftc)"
+TOOLCHAIN="${SWIFTC%/usr/bin/swiftc}"
 PLATFORM_PLUGINS="$(cd "$(dirname "$SDK")/../usr/lib/swift/host/plugins" 2>/dev/null && pwd || true)"
-PLUGIN_ARGS=()
+SWIFT_SDK_ARGS=(-sdk "$SDK")
 if [ -n "$PLATFORM_PLUGINS" ] && [ -d "$PLATFORM_PLUGINS" ] && [ -x "$TOOLCHAIN/usr/bin/swift-plugin-server" ]; then
-  PLUGIN_ARGS=(-external-plugin-path "$PLATFORM_PLUGINS#$TOOLCHAIN/usr/bin/swift-plugin-server")
+  SWIFT_SDK_ARGS+=(-external-plugin-path "$PLATFORM_PLUGINS#$TOOLCHAIN/usr/bin/swift-plugin-server")
 fi
 
 mkdir -p "$OUT_DIR"
@@ -60,7 +59,7 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -c "$SCRIPT_DIR/Plugin/OPDUnlockMechanism.mm" \
   -o "$OUT_DIR/OPDUnlockMechanism.o"
 
-swiftc -parse-as-library -whole-module-optimization -target arm64-apple-macos26.0 -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
+swiftc -parse-as-library -whole-module-optimization -target arm64-apple-macos26.0 "${SWIFT_SDK_ARGS[@]}" -O \
   -module-name OPDUnlockPlugin \
   -emit-object \
   "$SCRIPT_DIR/../OPDPatternGeometry.swift" \

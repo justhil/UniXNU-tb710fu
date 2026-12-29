@@ -9,15 +9,14 @@ OUT_DIR="${1:-$REPO_ROOT/out/OPDTouchControl}"
 APP="$OUT_DIR/OPDTouchControl.app"
 APPEX="$APP/Contents/PlugIns/OPDTouchControlWidget.appex"
 unset SDKROOT
-if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
-  export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-fi
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
-TOOLCHAIN="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain"
+# Respect DEVELOPER_DIR/xcode-select, including versioned Xcode bundles.
+SWIFTC="$(xcrun --sdk macosx --find swiftc)"
+TOOLCHAIN="${SWIFTC%/usr/bin/swiftc}"
 PLATFORM_PLUGINS="$(cd "$(dirname "$SDK")/../usr/lib/swift/host/plugins" 2>/dev/null && pwd || true)"
-PLUGIN_ARGS=()
+SWIFT_SDK_ARGS=(-sdk "$SDK")
 if [ -n "$PLATFORM_PLUGINS" ] && [ -d "$PLATFORM_PLUGINS" ] && [ -x "$TOOLCHAIN/usr/bin/swift-plugin-server" ]; then
-  PLUGIN_ARGS=(-external-plugin-path "$PLATFORM_PLUGINS#$TOOLCHAIN/usr/bin/swift-plugin-server")
+  SWIFT_SDK_ARGS+=(-external-plugin-path "$PLATFORM_PLUGINS#$TOOLCHAIN/usr/bin/swift-plugin-server")
 fi
 AIMP="$TOOLCHAIN/usr/bin/appintentsmetadataprocessor"
 ARCH="arm64"
@@ -46,7 +45,7 @@ for file in OPDPenSession OPDPenPaper; do
 done
 
 echo "==> [2/5] Compiling Native macOS 26/27 Liquid Glass Control Center + Hardware Monitor app..."
-control_args=(-parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
+control_args=(-parse-as-library -target "$TARGET" "${SWIFT_SDK_ARGS[@]}" -O \
   -import-objc-header "$SCRIPT_DIR/OPDHidBridge.h" \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
   "$SCRIPT_DIR/OPDRotationWindowAdapter.swift" \
@@ -148,7 +147,7 @@ cat > "$OUT_DIR/protocols.json" <<'JSON'
   "WidgetBundle"
 ]
 JSON
-swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
+swiftc -parse-as-library -target "$TARGET" "${SWIFT_SDK_ARGS[@]}" -O \
   -application-extension \
   -module-name OPDTouchControlWidget \
   -Xfrontend -const-gather-protocols-file -Xfrontend "$OUT_DIR/protocols.json" \
