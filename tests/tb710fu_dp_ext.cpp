@@ -815,6 +815,13 @@ static void testGopSupportStartAndExtAbiInvariants() {
     /* bgColor MUST be read from kRequestMasks + 8, never kRequestOptions + 0 */
     assert(extDisp.find("bytes + kRequestMasks + 8") != std::string::npos);
     assert(extDisp.find("memcpy(&bgColor, bytes + kRequestOptions") == std::string::npos);
+    /* 26C5035r reuses the disable word for layer readiness after validation. */
+    const auto presentStart = extDisp.find("bool presentSwapRequestLocked(");
+    const auto presentEnd = extDisp.find("void kickOnceLocked()", presentStart);
+    assert(presentStart != std::string::npos && presentEnd != std::string::npos);
+    const auto present = extDisp.substr(presentStart, presentEnd - presentStart);
+    assert(present.find("kRequestMasks") == std::string::npos);
+    assert(present.find("native_legacy_blank_state") == std::string::npos);
     /* Hardware INTF_0 VSync MUST be unmasked on hotplug IN & protected by IRQ spinlock */
     assert(extDisp.find("tb710fu_ext_vblank_enable(true)") != std::string::npos);
     assert(gopSupp.find("vblankLockIrq()") != std::string::npos);
@@ -1061,6 +1068,49 @@ static void testTimingGuards() {
     printf("[PASS] testTimingGuards (exact timing, budget, forced modes)\n");
 }
 
+static void testValidatedSwapSource() {
+    struct Request { uint32_t updated, disabled, background; };
+    using Swaps = Tb710fuDpValidatedSwaps<Request, uint32_t>;
+    Swaps swaps = {};
+    const uint32_t surfaces[] = {40, 43};
+    Request frames[] = {{1, 0, 0}, {15, 14, 0}, {0x80000001u, 0x80000000u, 0xff000000u},
+                        {0x8000000fu, 0x8000000eu, 0xff000000u}};
+    for (unsigned i = 0; i < 4; ++i) {
+        auto &r = frames[i];
+        assert((r.updated & ~r.disabled) == 1u);
+        assert(swaps.accept(&r, &surfaces[i % 2], r.background));
+        r.disabled |= 1u; // Both 26C5035r completion paths set the layer-0 ready bit.
+        assert(r.updated == r.disabled);
+    }
+    Request black{}, color{};
+    assert(swaps.accept(&black, nullptr, 0));
+    assert(swaps.accept(&color, nullptr, 0x123456u));
+    assert(swaps.find(&black)->sourceFor(nullptr) == Swaps::Source::Fill);
+    assert(swaps.find(&black)->fillArgb == 0xff000000u);
+    assert(swaps.find(&color)->fillArgb == 0xff123456u);
+    assert(swaps.find(&color)->sourceFor(&surfaces[0]) == Swaps::Source::Invalid);
+    for (unsigned i = 0; i < 4; ++i) {
+        auto *r = &frames[i];
+        assert(!swaps.accept(r, nullptr, 0));
+        const auto *swap = swaps.find(r);
+        assert(swap && swap->sourceFor(&surfaces[i % 2]) == Swaps::Source::Layer);
+        assert(swap->sourceFor(nullptr) == Swaps::Source::Invalid);
+        assert(swap->sourceFor(&surfaces[(i + 1) % 2]) == Swaps::Source::Invalid);
+        swaps.forget(r);
+        assert(!swaps.find(r));
+    }
+    swaps.clear();
+    assert(!swaps.find(&black) && !swaps.find(&color) && !swaps.find(nullptr));
+    Request queue[17] = {};
+    for (unsigned i = 0; i < 16; ++i) assert(swaps.accept(queue + i, surfaces, 0));
+    assert(!swaps.accept(queue + 16, nullptr, 0));
+    assert(swaps.accept(queue, surfaces, 0));
+    swaps.forget(queue);
+    assert(swaps.accept(queue, nullptr, 0));
+    assert(swaps.find(queue)->sourceFor(nullptr) == Swaps::Source::Fill);
+    printf("[PASS] testValidatedSwapSource (ready masks, fill, identity, drain and reuse)\n");
+}
+
 static void testSubmissionAndWork() {
     using namespace Wire;
     auto &d = DpCtrl::gDp;
@@ -1140,6 +1190,7 @@ int main() {
     testDpPhy();
     testStreamGuards();
     testLinkRetrain();
+    testValidatedSwapSource();
     testSubmissionAndWork();
     testTimingGuards();
     testDpScanout();

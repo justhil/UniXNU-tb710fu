@@ -79,6 +79,50 @@ size_t   tb710fu_crash_ring_copy(char *out, size_t cap, int live) TB710FU_WEAK_I
 #ifdef __cplusplus
 }
 
+/* 26C5035r reuses the layer-disable bits for completion after validateSwap.
+ * Remember the accepted source instead of decoding those mutable bits twice.
+ * The IOMFB queue owns both pointers through completion; never retain them here. */
+template <class Request, class Surface>
+struct Tb710fuDpValidatedSwaps {
+    enum class Source { Invalid, Layer, Fill };
+    struct Entry {
+        const Request *request;
+        const Surface *surface;
+        uint32_t fillArgb;
+
+        Source sourceFor(const Surface *current) const {
+            if (!request || current != surface) return Source::Invalid;
+            return surface ? Source::Layer : Source::Fill;
+        }
+    };
+    Entry entries[16];
+
+    const Entry *find(const Request *request) const {
+        if (!request) return nullptr;
+        for (const auto &entry : entries) if (entry.request == request) return &entry;
+        return nullptr;
+    }
+    bool accept(const Request *request, const Surface *surface, uint32_t background) {
+        if (!request) return false;
+        const uint32_t fill = surface ? 0u : (background | 0xff000000u);
+        if (const auto *entry = find(request))
+            return entry->surface == surface && entry->fillArgb == fill;
+        for (auto &entry : entries) {
+            if (!entry.request) {
+                entry = {request, surface, fill};
+                return true;
+            }
+        }
+        return false;
+    }
+    void forget(const Request *request) {
+        for (auto &entry : entries) if (entry.request == request) entry = {};
+    }
+    void clear() {
+        for (auto &entry : entries) entry = {};
+    }
+};
+
 /* One outstanding flip on the IOMFB workloop. A returned swap is not evidence
  * that CTL_4 has latched it. Pin both slots until latch or a confirmed stop. */
 struct Tb710fuDpPresentation {

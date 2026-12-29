@@ -303,7 +303,8 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     uint64_t directClock;
     Tb710fuDpPresentation presentation;
 
-    const OriginalLegacySwapRequest *validated[16];
+    using ValidatedSwaps = Tb710fuDpValidatedSwaps<OriginalLegacySwapRequest, OSObject>;
+    ValidatedSwaps validated;
     const OriginalLegacySwapRequest *activeSwapRequest;
     const OriginalLegacySwapRequest *fencedRequest;
     uint32_t fencedTarget;
@@ -869,31 +870,9 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         return updated == 0u && (disabled & ~1u) == 0u && bgColor != 0u;
     }
 
-    bool addValidatedLocked(const OriginalLegacySwapRequest *req) {
-        for (unsigned i = 0u; i < 16u; ++i) {
-            if (validated[i] == req) return true;
-        }
-        for (unsigned i = 0u; i < 16u; ++i) {
-            if (!validated[i]) {
-                validated[i] = req;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool isValidatedLocked(const OriginalLegacySwapRequest *req) const {
-        for (unsigned i = 0u; i < 16u; ++i) {
-            if (validated[i] == req) return true;
-        }
-        return false;
-    }
-
     void forgetValidatedLocked(const OriginalLegacySwapRequest *req) {
         if (!req) return;
-        for (unsigned i = 0u; i < 16u; ++i) {
-            if (validated[i] == req) validated[i] = nullptr;
-        }
+        validated.forget(req);
         if (fencedRequest == req) {
             fencedRequest = nullptr;
             if (fenceTimer) fenceTimer->cancelTimeout();
@@ -901,7 +880,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     void clearAllValidatedLocked() {
-        for (unsigned i = 0u; i < 16u; ++i) validated[i] = nullptr;
+        validated.clear();
         fencedRequest = nullptr;
         if (fenceTimer) fenceTimer->cancelTimeout();
     }
@@ -1048,25 +1027,21 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         else if (pendingSwapRequest()) kickOnceLocked();
     }
 
-    bool presentSwapRequestLocked(const OriginalLegacySwapRequest *request) {
-        auto *requestBytes = reinterpret_cast<const uint8_t *>(request);
-        uint32_t updated = 0u, disabled = 0u, bgColor = 0u;
-        memcpy(&updated, requestBytes + kRequestMasks + 0, 4);
-        memcpy(&disabled, requestBytes + kRequestMasks + 4, 4);
-        memcpy(&bgColor, requestBytes + kRequestMasks + 8, 4);
-
-        const bool isBlank = native_legacy_blank_state(updated, disabled, bgColor) != 0;
-        const bool isBgOnly = extBackgroundOnlyState(updated, disabled, bgColor);
+    bool presentSwapRequestLocked(const ValidatedSwaps::Entry &swap) {
+        auto *requestBytes = reinterpret_cast<const uint8_t *>(swap.request);
         OSObject *surface = nullptr;
         memcpy(&surface, requestBytes + kRequestSurfaces, sizeof(surface));
-        if (isBlank || isBgOnly || !surface) {
-            const uint32_t fillArgb = isBgOnly ? (bgColor | 0xff000000u) : 0xff000000u;
+        const auto source = swap.sourceFor(surface);
+        if (source == ValidatedSwaps::Source::Invalid) return false;
+        if (source == ValidatedSwaps::Source::Fill) {
+            const uint32_t fillArgb = swap.fillArgb;
             if (!fillScratchSolidLocked(fillArgb)) return false;
             if (scratchBuf) {
                 sampleBufferVaOnce(scratchBuf->getBytesNoCopy(), scratchBytes,
                                    scratchStride, activeWidth, activeHeight);
             }
-            return submitFrameLocked(-1, scratchIova, scratchStride, activeWidth, activeHeight, !isBgOnly, 16u);
+            return submitFrameLocked(-1, scratchIova, scratchStride, activeWidth, activeHeight,
+                                     fillArgb == 0xff000000u, 16u);
         }
 
         if (!surface->metaCast("IOSurface")) return false;
@@ -1142,7 +1117,8 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     void kickOnceLocked() {
         if (swapInFlight || stopping || draining || outputFailed || pendingDpuStop || !logicalPM) return;
         const OriginalLegacySwapRequest *request = pendingSwapRequest();
-        if (!request || !isValidatedLocked(request)) return;
+        const auto *swap = validated.find(request);
+        if (!swap) return;
         if (connected && powered && !gpuWroteLocked(request)) return;
         if (!activateOnlyPendingSwap(request)) {
             forgetValidatedLocked(request);
@@ -1154,7 +1130,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
             finishInflightSwapLocked();
             return;
         }
-        if (!tb710fu_dp_dpu_is_active() || !presentSwapRequestLocked(request)) {
+        if (!tb710fu_dp_dpu_is_active() || !presentSwapRequestLocked(*swap)) {
             __atomic_fetch_add(&gExtStats[21], 1u, __ATOMIC_RELAXED);
             failOutputLocked(-130);
             finishInflightSwapLocked();
@@ -1674,11 +1650,12 @@ public:
             return false;
         }
 
+        OSObject *surfaces[4] = {};
+        memcpy(surfaces, bytes + kRequestSurfaces, sizeof(surfaces));
         if (native_legacy_blank_state(updated, disabled, bgColor) ||
             extBackgroundOnlyState(updated, disabled, bgColor)) {
-            OSObject *surf0 = nullptr;
-            memcpy(&surf0, bytes + kRequestSurfaces, sizeof(surf0));
-            if (surf0 != nullptr || !addValidatedLocked(request)) {
+            if (surfaces[0] || surfaces[1] || surfaces[2] || surfaces[3] ||
+                !validated.accept(request, nullptr, bgColor)) {
                 __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gExtStats[7], 11u, __ATOMIC_RELAXED);
                 return false;
@@ -1700,8 +1677,6 @@ public:
             return false;
         }
 
-        OSObject *surfaces[4] = {};
-        memcpy(surfaces, bytes + kRequestSurfaces, sizeof(surfaces));
         OSObject *surface = surfaces[0];
         if (!surface || surfaces[1] || surfaces[2] || surfaces[3] || !surface->metaCast("IOSurface")) {
             __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
@@ -1728,7 +1703,7 @@ public:
             stride < minRowBytes ||
             !native_legacy_surface_bounds(static_cast<uint32_t>(sw), static_cast<uint32_t>(sh),
                                           stride, alloc, memory->getLength()) ||
-            !addValidatedLocked(request)) {
+            !validated.accept(request, surface, bgColor)) {
             __atomic_fetch_add(&gExtStats[6], 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gExtStats[7], 6u, __ATOMIC_RELAXED);
             return false;
