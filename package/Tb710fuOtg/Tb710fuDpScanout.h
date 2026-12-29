@@ -172,6 +172,74 @@ struct Pipe {
 constexpr Pipe kDma2 = {2u, kSsppDma2, kFetchBitDma2, kCtlFlushDma2, kCtlLayer4Ext2};
 constexpr Pipe kDma4 = {4u, kSsppDma4, kFetchBitDma4, kCtlFlushDma4, kCtlLayer4Ext4};
 
+// Pattern 1 uses the same eight BGRA columns and 4px frame as Caihong's
+// dpDpuStartTestBarsLocked (61f63c4). Never borrow its slot 8: WindowServer
+// keeps submitting on 8..10 and the pad owns scratch 11. Under gDp.lock,
+// publish one immutable mapping per dock stream. Do not mutate it at flip.
+extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
+extern "C" volatile uint32_t native_ufs_dpu_state;
+extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
+constexpr unsigned kBarsSlot = 12u;
+constexpr uint32_t kBars = 1u, kSolid = 2u, kSourceMask = 3u, kLinearQos = 4u;
+
+struct BarsBuffer {
+    IOBufferMemoryDescriptor *memory;
+    uint64_t *pages;
+    unsigned count;
+    uint32_t stride;
+
+    void release() {
+        if (pages) IOFreeData(pages, count * sizeof(uint64_t));
+        pages = nullptr;
+        if (memory) {
+            memory->complete();
+            OSSafeReleaseNULL(memory);
+        }
+    }
+
+    // Prepare without the DP lock: wired allocation and painting must never
+    // hold up a swap or HPD OUT. The caller releases partial results too.
+    bool prepare(uint32_t w, uint32_t h) {
+        if (!((w == 1920u && h == 1080u) || (w == 1280u && h == 720u))) return false;
+        stride = (w * 4u + 63u) & ~63u;
+        const unsigned bytes = (stride * h + 16383u) & ~16383u;
+        count = bytes / 4096u;
+        memory = IOBufferMemoryDescriptor::withOptions(
+            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
+            bytes, 16384u);
+        if (!memory) return false;
+        if (memory->prepare() != kIOReturnSuccess) {
+            OSSafeReleaseNULL(memory);
+            return false;
+        }
+        auto *pixels = static_cast<uint32_t *>(memory->getBytesNoCopy());
+        if (!pixels) return false;
+        pages = static_cast<uint64_t *>(IOMallocData(count * sizeof(uint64_t)));
+        if (!pages) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            IOByteCount len = 0;
+            const uint64_t pa = memory->getPhysicalSegment(i * 4096u, &len, kIOMemoryMapperNone);
+            if (!pa || len < 4096u || (pa & 4095u) || pa >= (1ull << 36)) return false;
+            pages[i] = pa;
+        }
+        constexpr uint32_t colors[8] = {
+            0xffebebeb, 0xff00ebeb, 0xffebeb00, 0xff00eb00,
+            0xffeb00eb, 0xff0000eb, 0xffeb0000, 0xff101010,
+        };
+        const uint32_t pitch = stride / 4u;
+        for (uint32_t y = 0; y < h; ++y) {
+            uint32_t *row = pixels + y * pitch;
+            for (uint32_t x = 0; x < w; ++x) {
+                const bool edge = y < 4u || y >= h - 4u || x < 4u || x >= w - 4u;
+                row[x] = edge ? 0xffffffffu : colors[x * 8u / w];
+            }
+        }
+        memset(pixels + pitch * h, 0, bytes - stride * h);
+        clean_dcache64(reinterpret_cast<addr64_t>(pixels), bytes, 0);
+        return true;
+    }
+};
+
 struct State {
     MmioRegion dpu;
     bool mapped;
@@ -186,6 +254,10 @@ struct State {
     Pipe pipe;
     uint32_t requestedPipe; /* only consumed with a real, backed frame */
     uint32_t prevExcl, prevMulti;
+    BarsBuffer bars;
+    uint32_t barsIova;
+    uint32_t requestedPattern, appliedPattern, patternFrame;
+    bool patternSettling;
     uint32_t outW;
     uint32_t outH;
     uint32_t curIova;
@@ -306,7 +378,7 @@ static void captureInherited(const Pipe &pipe) {
 }
 
 static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t fullW, uint32_t h,
-                        uint32_t iova, uint32_t stride, bool solidBlack) {
+                        uint32_t iova, uint32_t stride, bool solidFill, uint32_t pattern = 0u) {
     /* Caller must supply mapped backing even for constant fill. */
     const uint32_t sliceSize = (h << 16) | sliceW;
     wr(sspp + kSsppSrcSize, sliceSize);
@@ -320,16 +392,20 @@ static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t 
     wr(sspp + kSsppSrc3Addr, 0u);
     wr(sspp + kSsppSrcYstride0, stride);
     wr(sspp + kSsppSrcYstride1, 0u);
-    wr(sspp + kSsppSrcFormat, gScanout.srcFmt | (solidBlack ? kSrcSolidFill : 0u));
+    wr(sspp + kSsppSrcFormat, gScanout.srcFmt | (solidFill ? kSrcSolidFill : 0u));
     wr(sspp + kSsppUnpackPat, gScanout.unpackPat);
-    wr(sspp + kSsppConstColor, 0u);
+    wr(sspp + kSsppConstColor, (pattern & kSourceMask) == kSolid ? 0xffff00ffu : 0u);
     wr(sspp + kSsppUbwcStatic, 0u);
     wr(sspp + kSsppFetchCfg, gScanout.fetchCfg);
-    wr(sspp + kSsppDangerLut, gScanout.dangerLut);
-    wr(sspp + kSsppSafeLut, gScanout.safeLut);
-    wr(sspp + kSsppQosCtrl, gScanout.qosCtrl);
-    wr(sspp + kSsppCreqLut0, gScanout.creqLut0);
-    wr(sspp + kSsppCreqLut1, gScanout.creqLut1);
+    // Same index selection as opd2404_dpu_setup_pipe_qos: TB710FU live.dtb
+    // sde-{danger,safe}-lut[1] (linear, landscape), creq-lut[0] (1:1).
+    // Do not change speculative prefetch, global VBIF or the panel's votes.
+    const bool linear = (pattern & kLinearQos) != 0u;
+    wr(sspp + kSsppDangerLut, linear ? 0xffffu : gScanout.dangerLut);
+    wr(sspp + kSsppSafeLut, linear ? 0xfff0u : gScanout.safeLut);
+    wr(sspp + kSsppQosCtrl, gScanout.qosCtrl | (linear ? 1u : 0u));
+    wr(sspp + kSsppCreqLut0, linear ? 0x44556666u : gScanout.creqLut0);
+    wr(sspp + kSsppCreqLut1, linear ? 0x112233u : gScanout.creqLut1);
     // This source occupies one rectangle, including on each half of a split
     // mode. A CTL reset does not establish SSPP_RECT_SOLO for a reused pipe.
     wr(sspp + kSsppExclRecCtrl, 0u);
@@ -373,6 +449,7 @@ static void armSignatures() {
 struct PixelDiag {
     uint32_t pipe, request, beforeExcl, beforeMulti, format, stride;
     uint32_t fetch, ext2, ext4, mux, frame, valid, lm, intf;
+    uint32_t requested, applied, addr, color, qos, safe, creqLo, creqHi;
 };
 
 // Caller holds gDp.lock and checks pixel0_clk; never touch a detached block.
@@ -389,6 +466,15 @@ static PixelDiag pixelDiag() {
     p.ext2 = rd(kCtl4 + kCtlLayer4Ext2);
     p.ext4 = rd(kCtl4 + kCtlLayer4Ext4);
     p.mux = rd(kIntf0 + kIntfMux);
+    p.requested = gScanout.requestedPattern;
+    p.applied = gScanout.appliedPattern;
+    const uint32_t base = gScanout.pipe.base;
+    p.addr = rd(base + kSsppSrc0Addr);
+    p.color = rd(base + kSsppConstColor);
+    p.qos = rd(base + kSsppQosCtrl);
+    p.safe = rd(base + kSsppSafeLut);
+    p.creqLo = rd(base + kSsppCreqLut0);
+    p.creqHi = rd(base + kSsppCreqLut1);
     p.frame = frameCount();
     const uint32_t ready = kMisrEnable | kMisrStatus;
     if ((rd(kLmMisr) & ready) == ready) {
@@ -399,7 +485,11 @@ static PixelDiag pixelDiag() {
         p.intf = rd(kIntfMisr + 4u);
         p.valid |= 2u;
     }
-    if (p.frame != frameCount() || flushPending()) p.valid = 0u;
+    // Discard the transition frame and the first full-frame MISR sample.
+    if (gScanout.patternSettling && p.frame - gScanout.patternFrame >= 2u && !flushPending())
+        gScanout.patternSettling = false;
+    if (p.frame != frameCount() || flushPending() || p.applied != p.requested ||
+        p.request != p.pipe || gScanout.patternSettling) p.valid = 0u;
     return p;
 }
 
@@ -535,6 +625,15 @@ static bool stop() {
     }
     wr(kIntf0 + kIntfMux, 0x000f000fu); /* unbind INTF_0 */
 
+    // The old frame can remain in flight across a source change. Retire
+    // slot 12 only after detach, INTF idle and CTL reset have all completed.
+    if (gScanout.bars.memory) {
+        if (!native_ufs_dpu_map(kBarsSlot, nullptr, 0u)) return false;
+        gScanout.bars.release();
+        gScanout.barsIova = 0u;
+    }
+    gScanout.requestedPattern = gScanout.appliedPattern = 0u;
+    gScanout.patternSettling = false;
     gScanout.dual = false;
     gScanout.dock = false;
     gScanout.requestedPipe = 0u;
@@ -743,24 +842,38 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
         __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);
         return false;
     }
-    const uint32_t w = width ? width : gScanout.outW;
-    const uint32_t h = height ? height : gScanout.outH;
-    const uint32_t effIova = iova ? iova : gScanout.safeIova;
-    const uint32_t effStride = stride ? stride : gScanout.curStride;
+    uint32_t w = width ? width : gScanout.outW;
+    uint32_t h = height ? height : gScanout.outH;
+    uint32_t effIova = iova ? iova : gScanout.safeIova;
+    uint32_t effStride = stride ? stride : gScanout.curStride;
     if (!effIova || (!iova && !solidBlack) || w > gScanout.outW || h > gScanout.outH ||
         (gScanout.dual && (w & 1u)) || effStride < w * 4u || effStride > 0xffffu ||
         (uint64_t)effStride * h > (32ull << 20)) {
         __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);
         return false;
     }
-    const bool useBlack = solidBlack;
+    // Keep the IOMFB swap/retirement path intact. Blank and sleep always
+    // win; diagnostic sources replace only the actual nonblank DMA input.
+    const uint32_t pattern = gScanout.dock && !solidBlack ? gScanout.requestedPattern : 0u;
+    const uint32_t source = pattern & kSourceMask;
+    if (source) {
+        w = gScanout.outW;
+        h = gScanout.outH;
+        effIova = source == kBars ? gScanout.barsIova : gScanout.safeIova;
+        effStride = source == kBars ? gScanout.bars.stride : w * 4u;
+        if (!effIova || effStride < w * 4u) {
+            __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);
+            return false;
+        }
+    }
+    const bool solidFill = solidBlack || source == kSolid;
     const bool dual = gScanout.dual;
     const uint32_t sliceW = dual ? (w / 2u) : w;
 
     // A route change is part of the next ordinary swap, never a second flip
     // from sysctl. Recheck ownership at commit time, not just at request time.
     uint32_t flush = gScanout.pipe.flush | kCtlFlushLm4 | kCtlFlushCtl;
-    const bool change = gScanout.dock && !useBlack && !flushPending() &&
+    const bool change = gScanout.dock && !solidFill && !flushPending() &&
                         gScanout.requestedPipe != gScanout.pipe.id;
     if (change) {
         const Pipe &next = gScanout.requestedPipe == 2u ? kDma2 : kDma4;
@@ -774,7 +887,7 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
     }
     const uint32_t base = gScanout.pipe.base;
     if (rd(base + kSsppErrStatus)) ++gScanout.dmaErrs;
-    programPipe(base, 0u, sliceW, w, h, effIova, effStride, useBlack);
+    programPipe(base, 0u, sliceW, w, h, effIova, effStride, solidFill, pattern);
     if (change) routeLeft(gScanout.pipe, false);
     if (dual) {
         const uint32_t err5 = rd(kSsppDma5 + kSsppErrStatus);
@@ -782,10 +895,16 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
             gScanout.dmaErrs++;
             wr(kSsppDma5 + kSsppErrStatus, 1u << 31);
         }
-        programPipe(kSsppDma5, sliceW, w - sliceW, w, h, effIova, effStride, useBlack);
+        programPipe(kSsppDma5, sliceW, w - sliceW, w, h, effIova, effStride, solidFill);
         flush |= kCtlFlushDma5 | kCtlFlushLm5;
     }
     wr(kCtl4 + kCtlFlush, flush);
+    if (gScanout.dock && (pattern != gScanout.appliedPattern || change)) {
+        gScanout.appliedPattern = pattern;
+        gScanout.patternFrame = frameCount();
+        gScanout.patternSettling = true;
+        armSignatures();
+    }
     gScanout.curIova = effIova;
     gScanout.curStride = effStride;
     __atomic_fetch_add(&gScanout.liveFlips, 1u, __ATOMIC_RELAXED);

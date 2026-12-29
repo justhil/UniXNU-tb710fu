@@ -194,6 +194,7 @@ static struct sysctl_oid gDpBistOid;
 static struct sysctl_oid gDpRetrainOid;
 static struct sysctl_oid gDpModeOid;
 static struct sysctl_oid gDpPipeOid;
+static struct sysctl_oid gDpPatternOid;
 static struct sysctl_oid gDpDiagOid;
 
 static inline uint32_t rd(uint32_t off) { return gDp.dp.va[off / 4u]; }
@@ -1504,6 +1505,62 @@ static int dpPipeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
     return rc;
 }
 
+// Native 60 Hz dock diagnostic, not DP TPG. 0 desktop, 1 wired bars,
+// 2 SSPP solid magenta; +4 on linear buffers selects board 1:1 QoS.
+// The next nonblank swap performs the transition. Never kick a second CTL
+// flush behind IOMFB or take its gate while holding the DP lock.
+static bool patternReadyLocked(uint32_t stream) {
+    return stream == gDp.streamAttempt && gDp.stage == 5 && gDp.mapped &&
+           DpPhy::gPhy.linkClkOn && DpPhy::gPhy.pixelClkOn && outputWantedLocked() &&
+           !gDp.bistActive && !gDp.bistWanted && !gDp.retrainReq && !gDp.workPending &&
+           DpScanout::isActive() && !DpScanout::isStopping() && DpScanout::gScanout.dock;
+}
+
+static int dpPatternSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    using namespace DpScanout;
+    IOLockLock(gDp.lock);
+    const uint32_t stream = gDp.streamAttempt;
+    int val = static_cast<int>(gScanout.requestedPattern);
+    IOLockUnlock(gDp.lock);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1 && val != 2 && val != 4 && val != 5) return 22;
+    const uint32_t pattern = static_cast<uint32_t>(val);
+    IOLockLock(gDp.lock);
+    if (!patternReadyLocked(stream)) {
+        IOLockUnlock(gDp.lock);
+        return 16;
+    }
+    BarsBuffer candidate = {};
+    int rc = 0;
+    if ((pattern & kSourceMask) == kBars && !gScanout.barsIova) {
+        const uint32_t w = gScanout.outW, h = gScanout.outH;
+        IOLockUnlock(gDp.lock);
+        const bool ready = candidate.prepare(w, h);
+        IOLockLock(gDp.lock);
+        if (!patternReadyLocked(stream) || gScanout.outW != w || gScanout.outH != h) {
+            rc = 16;
+        } else if (!gScanout.barsIova) {
+            if (!ready) rc = 12;
+            else if (!(DpScanout::native_ufs_dpu_state >> 31)) rc = 5;
+            else {
+                const uint32_t iova = DpScanout::native_ufs_dpu_map(kBarsSlot, candidate.pages, candidate.count);
+                if (!iova) rc = 5;
+                else {
+                    gScanout.bars.memory = candidate.memory;
+                    gScanout.bars.stride = candidate.stride;
+                    gScanout.barsIova = iova;
+                    candidate.memory = nullptr;
+                }
+            }
+        }
+    }
+    if (!rc) gScanout.requestedPattern = pattern;
+    IOLockUnlock(gDp.lock);
+    candidate.release();
+    return rc;
+}
+
 static int dpModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     IOLockLock(gDp.lock);
     int val = gDp.forceMode;
@@ -1537,7 +1594,7 @@ static void readStreamPeriodsLocked(uint32_t &line, uint32_t &frame) {
 }
 
 static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[1280];
+    char buf[1536];
     uint8_t ds[4] = {}, rdInt = 0u, lcfg[9] = {}, post[8] = {}, pwr = 0u;
     uint32_t c[12] = {};
     IOLockLock(gDp.lock);
@@ -1568,7 +1625,8 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
                  "period=(line=%u frame=%u) ahb=(cc=%x ca=%x i1=%x i2=%x) "
                  "cc=(p0=%x/%x m=%u n=%x d=%x cb=%x l=%x/%x div=%x lcb=%x icb=%x acb=%x) "
                  "pipe=(dma=%u req=%u inherited=%x/%x fmt=%x stride=%u fetch=%x ext=%x/%x mux=%x) "
-                 "misr=(frame=%u valid=%x lm4=%08x intf0=%08x)",
+                 "misr=(frame=%u valid=%x lm4=%08x intf0=%08x) "
+                 "pattern=(want=%u applied=%u addr=%08x color=%08x qos=%x safe=%x creq=%08x%08x)",
                  gDp.forceMode,
                  gDp.activeMode.h_active, gDp.activeMode.h_blank, gDp.activeMode.h_front_porch, gDp.activeMode.h_sync_width,
                  gDp.activeMode.v_active, gDp.activeMode.v_blank, gDp.activeMode.v_front_porch, gDp.activeMode.v_sync_width,
@@ -1588,7 +1646,8 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
                  rd(kAhb + kRegIntrStatus), rd(kAhb + kRegIntrStatus2),
                  c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11],
                  px.pipe, px.request, px.beforeExcl, px.beforeMulti, px.format, px.stride,
-                 px.fetch, px.ext2, px.ext4, px.mux, px.frame, px.valid, px.lm, px.intf);
+                 px.fetch, px.ext2, px.ext4, px.mux, px.frame, px.valid, px.lm, px.intf,
+                 px.requested, px.applied, px.addr, px.color, px.qos, px.safe, px.creqHi, px.creqLo);
     } else {
         snprintf(buf, sizeof(buf),
                  "idle stage=%d mapped=%d aux=%d lclk=%d pclk=%d "
@@ -1701,6 +1760,15 @@ static void start() {
     gDpPipeOid.oid_fmt = "I";
     gDpPipeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gDpPipeOid);
+
+    gDpPatternOid.oid_parent = &sysctl__kern_children;
+    gDpPatternOid.oid_number = OID_AUTO;
+    gDpPatternOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gDpPatternOid.oid_name = "tb710fu_dp_pattern";
+    gDpPatternOid.oid_handler = dpPatternSysctl;
+    gDpPatternOid.oid_fmt = "I";
+    gDpPatternOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gDpPatternOid);
 
     gDpDiagOid.oid_parent = &sysctl__kern_children;
     gDpDiagOid.oid_number = OID_AUTO;

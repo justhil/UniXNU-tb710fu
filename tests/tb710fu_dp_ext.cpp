@@ -339,6 +339,65 @@ extern "C" void tb710fu_otg_usb3_quiesce_for_4lane(void) {
 }
 extern "C" bool tb710fu_cdc_usb3_supply(int) __attribute__((weak));
 
+// Mirror IOBufferMemoryDescriptor's prepare/complete and 4K segment contracts.
+// Deliberately non-contiguous: using the first PA for the whole frame must fail.
+using IOOptionBits = unsigned;
+using addr64_t = uint64_t;
+enum { kIODirectionInOut = 3, kIOMemoryMapperNone = 4, kIOReturnSuccess = 0 };
+namespace BarsMemory {
+static bool badPage, failMap, failUnmap;
+static void (*duringAllocation)();
+static unsigned pins, maps, unmaps;
+static uint32_t *cleaned;
+static size_t length;
+}
+class IOBufferMemoryDescriptor {
+    std::vector<uint32_t> words;
+    bool pinned = false;
+public:
+    static IOBufferMemoryDescriptor *withOptions(IOOptionBits options, IOByteCount n, IOByteCount align) {
+        assert(options == 7 && !(n % 16384) && align == 16384);
+        if (BarsMemory::duringAllocation) BarsMemory::duringAllocation();
+        auto *b = new IOBufferMemoryDescriptor;
+        b->words.assign(n / 4, 0xcdcdcdcdu);
+        return b;
+    }
+    int prepare() { assert(!pinned); pinned = true; ++BarsMemory::pins; return 0; }
+    void complete() { assert(pinned); pinned = false; --BarsMemory::pins; }
+    void release() { assert(!pinned); delete this; }
+    void *getBytesNoCopy() { assert(pinned); return words.data(); }
+    uint64_t getPhysicalSegment(IOByteCount offset, IOByteCount *len, IOOptionBits option) {
+        assert(pinned && option == kIOMemoryMapperNone && offset < 4 * words.size() && !(offset % 4096));
+        *len = BarsMemory::badPage && offset == 4096 ? 4095 : 4096;
+        return 0x100000000ull + offset * 2;
+    }
+};
+static bool DpCtrlLockHeldForTest();
+extern "C" {
+volatile uint32_t native_ufs_dpu_state = 0x80000000u;
+void clean_dcache64(addr64_t va, unsigned n, int phys) {
+    assert(!phys && BarsMemory::pins);
+    BarsMemory::cleaned = reinterpret_cast<uint32_t *>(va);
+    BarsMemory::length = n;
+}
+uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
+    using namespace BarsMemory;
+    assert(slot == 12 && pins && DpCtrlLockHeldForTest());
+    if (count) {
+        assert(cleaned && length == 4096u * count);
+        for (unsigned i = 0; i < count; ++i) assert(pages[i] == 0x100000000ull + i * 8192);
+        ++maps;
+        if (failMap) return 0;
+    } else {
+        assert(!pages);
+        if (failUnmap) return 0;
+        ++unmaps;
+        cleaned = nullptr;
+    }
+    return 0x10000000u + (slot << 25);
+}
+}
+
 /* ---- Include the REAL production headers under test ---------------------- */
 #include "Tb710fuDp.h"
 #include "../Tb710fuUsbCdc/Tb710fuCrashRing.h"
@@ -922,6 +981,114 @@ static void initStreamTest() {
 
 // Exercise the actual native start, pipe selection, submit, latch and teardown.
 // Expected register addresses below are independent of DpScanout constants.
+static bool DpCtrlLockHeldForTest() { return DpCtrl::gDp.lock->locked != 0; }
+
+static void testDockPattern() {
+    using namespace BarsMemory;
+    constexpr uint64_t mdp = 0x0ae01000ull, dma = mdp + 0x28000u, vig = mdp + 0x4000u;
+    auto &d = DpCtrl::gDp;
+    auto &s = DpScanout::gScanout;
+    const auto m = DpCtrl::makeCeaMode(16);
+    auto select = [](int n) {
+        sysctl_req req{&n};
+        return DpCtrl::dpPatternSysctl(nullptr, nullptr, 0, &req);
+    };
+    auto flip = [](bool blank = false) {
+        IODelay(17000);
+        assert(tb710fu_dp_dpu_flip(blank ? 0 : 0x22000000, 7680, 1920, 1080, blank));
+    };
+    initStreamTest();
+    assert(select(1) == 16);
+    d.isBranchConverter = true;
+    Wire::bus.train = true;
+    mmio32(vig + 0x64) = 0x4321;
+    mmio32(vig + 0x6c) = 0x18;
+    assert(tb710fu_dp_dpu_start(&m, 0x26000000, 7680, true));
+    const auto seq = d.streamAttempt, trains = d.trainingAttempts;
+    const auto pulses = Wire::bus.pulses, resets = Wire::bus.resets;
+    flip();
+    assert(select(3) == 22 && select(-1) == 22 && select(8) == 22);
+    assert(mmio32(dma + 0x14) == 0x22000000 && !s.requestedPattern);
+    badPage = true;
+    assert(select(1) && !maps && !pins);
+    badPage = false; failMap = true;
+    assert(select(1) && !s.requestedPattern && !pins && maps == 1);
+    failMap = false;
+    assert(!select(1) && pins == 1 && maps == 2 && s.requestedPattern == 1);
+    assert(mmio32(dma + 0x14) == 0x22000000); // no out-of-band flip
+    assert(length >= 1920u * 1080u * 4u && cleaned[0] == 0xffffffffu);
+    const uint32_t expected[] = {0xffebebebu, 0xff00ebebu, 0xffebeb00u, 0xff00eb00u,
+                                 0xffeb00ebu, 0xff0000ebu, 0xffeb0000u, 0xff101010u};
+    for (uint32_t y = 0; y < 1080; ++y) for (uint32_t x = 0; x < 1920; ++x) {
+        bool edge = y < 4 || y >= 1076 || x < 4 || x >= 1916;
+        assert(cleaned[y * 1920 + x] == (edge ? 0xffffffffu : expected[x / 240]));
+    }
+    for (size_t i = 1920u * 1080; i < length / 4; ++i) assert(!cleaned[i]);
+    flip();
+    assert(mmio32(dma + 0x14) == 0x28000000 && !(mmio32(dma + 0x30) & (1u << 22)));
+    assert(mmio32(dma + 0x64) == 0x4321 && s.appliedPattern == 1);
+    mmio32(mdp + 0x48310) |= 0x200;
+    mmio32(mdp + 0x34180) |= 0x200;
+    assert(!DpScanout::pixelDiag().valid);
+    IODelay(17000);
+    assert(!DpScanout::pixelDiag().valid); // first full frame is still settling
+    IODelay(17000);
+    auto px = DpScanout::pixelDiag();
+    assert(px.valid == 3 && px.applied == 1 && px.requested == 1 && px.addr == 0x28000000);
+    assert(!select(5) && pins == 1 && maps == 2);
+    flip();
+    assert(mmio32(dma + 0x14) == 0x28000000 && mmio32(dma + 0x64) == 0xfff0);
+    assert(mmio32(dma + 0x60) == 0xffff && mmio32(dma + 0x6c) == 0x19);
+    assert(mmio32(dma + 0x74) == 0x44556666 && mmio32(dma + 0x78) == 0x112233);
+    assert(!mmio32(dma + 0x134) && mmio32(vig + 0x64) == 0x4321);
+    assert(!select(2));
+    flip();
+    assert(mmio32(dma + 0x14) == 0x26000000 && (mmio32(dma + 0x30) & (1u << 22)));
+    assert(mmio32(dma + 0x3c) == 0xffff00ff && mmio32(dma + 0x64) == 0x4321);
+    flip(true);
+    assert(!s.appliedPattern && s.requestedPattern == 2 && !mmio32(dma + 0x3c));
+    assert(!select(4));
+    flip();
+    assert(mmio32(dma + 0x14) == 0x22000000 && mmio32(dma + 0x64) == 0xfff0);
+    assert(!select(0));
+    flip();
+    assert(!s.appliedPattern && !mmio32(dma + 0x3c) && mmio32(dma + 0x64) == 0x4321);
+    assert(d.streamAttempt == seq && d.trainingAttempts == trains && !d.workPending && !d.retrainReq);
+    assert(Wire::bus.pulses == pulses && Wire::bus.resets == resets && d.stage == 5);
+    assert(!select(1));
+    flip();
+    Wire::bus.stalledFlush = true;
+    assert(!tb710fu_dp_dpu_stop() && pins && select(0) == 16 && !unmaps);
+    Wire::bus.stalledFlush = false;
+    failUnmap = true;
+    assert(!tb710fu_dp_dpu_stop() && pins && !unmaps && DpScanout::isStopping());
+    failUnmap = false;
+    assert(tb710fu_dp_dpu_stop() && !pins && unmaps == 1 && !s.requestedPattern && !s.appliedPattern);
+    assert(DpCtrl::finishDisconnectHardwareLocked());
+    initStreamTest();
+    Wire::bus.train = true;
+    assert(tb710fu_dp_dpu_start(&m, 0x26000000, 7680, true) && !s.dock && select(1) == 16);
+    assert(DpCtrl::finishDisconnectHardwareLocked() && !pins && maps == 2);
+    initStreamTest();
+    d.isBranchConverter = true;
+    Wire::bus.train = true;
+    const auto hd = DpCtrl::makeCeaMode(4);
+    assert(tb710fu_dp_dpu_start(&hd, 0x26000000, 5120, true));
+    int n = 1;
+    sysctl_req stale{&n, [] { ++DpCtrl::gDp.streamAttempt; }};
+    assert(DpCtrl::dpPatternSysctl(nullptr, nullptr, 0, &stale) == 16 && !pins && maps == 2);
+    duringAllocation = [] { assert(!DpCtrlLockHeldForTest()); ++DpCtrl::gDp.streamAttempt; };
+    assert(select(1) == 16 && !pins && !s.barsIova && !s.requestedPattern && maps == 2);
+    duringAllocation = nullptr;
+    assert(!select(1) && pins == 1 && maps == 3);
+    assert(tb710fu_dp_dpu_flip(0x22000000, 5120, 1280, 720, false));
+    assert(mmio32(dma + 0x24) == 5120 && cleaned[1280 * 360 + 640] == 0xffeb00ebu);
+    IOLockLock(d.lock);
+    assert(DpCtrl::finishDisconnectHardwareLocked() && !pins && unmaps == 2);
+    IOLockUnlock(d.lock);
+    printf("[PASS] testDockPattern (pinned bars, solid, blank, native QoS, stop, non-dock, stale)\n");
+}
+
 static void testDockFetch() {
     constexpr uint64_t mdp = 0x0ae01000ull, ctl = mdp + 0x19000, panel = mdp + 0x15000;
     constexpr uint64_t dma2 = mdp + 0x28000, dma4 = mdp + 0x2c000;
@@ -1421,6 +1588,7 @@ int main() {
     testDpPhy();
     testDockTiming();
     testDockFetch();
+    testDockPattern();
     testStreamGuards();
     testLinkRetrain();
     testValidatedSwapSource();
