@@ -110,6 +110,8 @@ struct Stimulus {
     unsigned frameUs, delayUs, videoUs, pulses, resets, lastCtrl, fifo, reads205;
     // Model latched topology separately from the software-visible shadow registers.
     unsigned holdMask, latchedMerge, latchedRight, dropEventPulse;
+    unsigned failedLinks, eqSource, eqSink;
+    bool rejectPatternOff;
 } bus;
 static void onWrite() {
     if (!bus.enabled) return;
@@ -136,17 +138,24 @@ static void onWrite() {
     if (bus.train) {
         if (ctrl == 0x200 && ctrl != bus.lastCtrl) {
             if (data == 0xf00) bus.fifo = 0x14u; // DPCD max rate HBR2
-            mmio32(dp + 0x20) = 8u;
+            if (bus.eqSource && !bus.eqSink) bus.eqSink = (data >> 8) & 0xffu;
+            // The last native write in EQ is TRAINING_PATTERN_DISABLE (0).
+            // Return AUX_ERROR, not the CR/EQ status from the previous read.
+            const bool off = state == bus.eqSource && bus.eqSink && data == 0;
+            mmio32(dp + 0x20) = bus.rejectPatternOff && off ? 1u << 27 : 8u;
         }
         if ((ctrl & 0x300) == 0x300) mmio32(dp + 0x20) = 1u << 18; // no I2C EDID
         // Only an edge on STATE_CTRL submits a pattern. During teardown the
         // old value is still readable between MAINLINK_DISABLE and STATE_CTRL=0.
-        if (state != bus.lastState && (state == 1 || state == 2 || state == 4)) {
+        if (state != bus.lastState && (state == 1 || state == 2 || state == 4 || state == 8)) {
+            if (state == 1) bus.eqSource = bus.eqSink = 0u;
+            else bus.eqSource = state;
             ++bus.patterns;
             if (!clocked || !(ml & 1u) || !(mmio32(dp + 0x230) & 1u) ||
                 !mmio32(dp + 0x1008) || !(mmio32(dp + 0x1044) & 31u)) ++bus.badPattern;
             // A previous SEND_VIDEO can leave 0x8001 visible. The video bit is not TPS1.
-            if (!bus.freezePattern && bus.clockedReset && !(bus.failFirstPattern && bus.clockedPulses == 1))
+            if (!bus.freezePattern && bus.clockedReset && bus.clockedPulses > bus.failedLinks &&
+                !(bus.failFirstPattern && bus.clockedPulses == 1))
                 mmio32(dp + 0x1040) = state << 3;
         }
     }
@@ -1395,6 +1404,67 @@ static void testLinkRetrain() {
     printf("[PASS] testLinkRetrain (0x8001, clocked reset, AUX replay, TPS timeout, clock guard)\n");
 }
 
+static void testDirectDpTraining() {
+    using namespace Wire;
+    auto &d = DpCtrl::gDp;
+    // Capture the transmitter state and the first native write in EQ separately.
+    for (unsigned pattern : {4u, 3u, 2u}) {
+        initStreamTest();
+        bus.train = true;
+        d.dpcd[0] = 0x14u;
+        d.dpcd[3] = pattern == 4u ? 0x80u : 0u;
+        assert(DpCtrl::trainLink(pattern == 4u ? 8100u : 5400u, 2, false, true, pattern != 2u));
+        assert(bus.eqSource == (1u << (pattern - 1u)));
+        assert(bus.eqSink == (pattern == 4u ? 0x07u : (0x20u | pattern)));
+        assert(bus.patterns == 2 && !bus.badPattern && !bus.droppedLive);
+        assert(DpCtrl::finishDisconnectHardwareLocked());
+    }
+    initStreamTest();
+    bus.train = bus.rejectPatternOff = true;
+    d.trainedLanes = d.trainedRateMbps = 0;
+    assert(!DpCtrl::trainLink(5400, 2, false, true, true));
+    assert(!d.trainedLanes && !d.trainedRateMbps && !d.firstFrame && d.lastErr == -113);
+    assert(bus.eqSink == 0x23u && mmio32(dp + 0x1004) == 0);
+    assert(DpCtrl::finishDisconnectHardwareLocked());
+    initStreamTest();
+    bus.train = true;
+    d.dpcd[0] = 0x12u; // do not interpret the reserved TPS4 bit for a 1.2 sink
+    d.dpcd[3] = 0x80u;
+    assert(DpCtrl::trainLink(2700, 2, false, true, true));
+    assert(bus.eqSource == 4u && bus.eqSink == 0x23u);
+    assert(DpCtrl::finishDisconnectHardwareLocked());
+    for (unsigned pin : {3u, 5u}) for (unsigned rev : {0u, 1u}) {
+        for (unsigned failures : {0u, 2u}) {
+            initStreamTest();
+            d.muxCtrl = 2;
+            d.pinAssignment = pin;
+            d.orientation = rev;
+            bus.train = true;
+            bus.failedLinks = failures;
+            DpCtrl::processWork();
+            const unsigned lanes = failures ? 2u : 4u;
+            // Two failed four-lane attempts must not settle for 4xRBR
+            // before trying 2xHBR2. The physical connector stays DP-only.
+            assert(d.stage == 4 && d.activeModeValid && !d.isBranchConverter);
+            assert(d.trainedLanes == lanes && d.trainedRateMbps == 5400);
+            assert(d.trainingAttempts == failures + 1 && d.tps1Timeouts == failures);
+            assert(DpPhy::gPhy.dpOnly4Lane && !bus.badPattern && !bus.droppedLive);
+            assert(mmio32(0x088e8000) == 2u);
+            assert(mmio32(0x088eaac8) == ((rev ? 0x20u : 0x10u) | lanes));
+            assert(mmio32(0x088eaa18) == (failures ? (rev ? 0x6du : 0x75u) : 0x7du));
+            assert(!DpCtrl::singlePixelDock(d.activeMode));
+            assert(tb710fu_dp_dpu_start(&d.activeMode, 0x26000000u, 7680u, true));
+            assert(d.stage == 5 && d.firstFrame && !d.bistActive);
+            d.hpdState = 0;
+            DpCtrl::processWork();
+            assert(!d.stage && !d.trainedLanes && !d.activeModeValid);
+            assert(!DpScanout::isActive() && !DpPhy::gPhy.dpOnly4Lane && !bus.droppedLive);
+        }
+    }
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testDirectDpTraining (TPS2/3/4 source and sink, C/E, both orientations, 4->2 and unplug)\n");
+}
+
 static void testStreamGuards() {
     using namespace Wire;
     const auto m = DpCtrl::makeCeaMode(16);
@@ -1956,6 +2026,7 @@ int main() {
     testDockPattern();
     testStreamGuards();
     testLinkRetrain();
+    testDirectDpTraining();
     testValidatedSwapSource();
     testDirectSlotLifetime();
     testSubmissionAndWork();

@@ -749,6 +749,10 @@ static void clearStreamEvidence() {
     gDp.bistActive = false;
 }
 
+static bool sinkSupportsTps4() {
+    return gDp.dpcd[0] >= 0x14u && (gDp.dpcd[3] & 0x80u);
+}
+
 static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool enhanced, bool tps3) {
     ++gDp.trainingAttempts;
     gDp.lastLinkRateTry = linkRateMbps;
@@ -829,10 +833,11 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
         return false;
     }
 
-    /* Stage 2: Channel Equalization (TPS2 / TPS3) */
-    const bool useTps3 = tps3 && (linkRateMbps >= 5400u);
-    const uint32_t eqStateBit = useTps3 ? 3u : 2u;
-    const uint8_t eqPatDpcd = useTps3 ? 0x23u : 0x22u;
+    // msm_dp_ctrl_link_train_2: TPS4 is state bit 3 at the source but
+    // pattern 7 at the sink. Unlike TPS2/3 it requires scrambling enabled.
+    const bool tps4 = sinkSupportsTps4();
+    const uint32_t eqStateBit = tps4 ? 4u : (tps3 ? 3u : 2u);
+    const uint8_t eqPatDpcd = tps4 ? 0x07u : (tps3 ? 0x23u : 0x22u);
     if (!setPatternStateBit(eqStateBit)) {
         gDp.lastErr = -111;
         return false;
@@ -866,7 +871,13 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
     }
 
     const uint8_t patOff = 0x00u;
-    (void)auxDpcdWrite(0x00102u, &patOff, 1u);
+    // EQ alone is insufficient: the sink may still be showing a training
+    // pattern. Never publish a successful link before it acknowledges exit.
+    if (auxDpcdWrite(0x00102u, &patOff, 1u) != 1) {
+        wr(kLink + kRegStateCtrl, 0u);
+        gDp.lastErr = -113;
+        return false;
+    }
     IODelay(4000);
     wr(kLink + kRegStateCtrl, 0x00u);
     gDp.lastMlReady = rd(kLink + kRegMainlinkReady);
@@ -1324,42 +1335,26 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
     if (maxRate > 8100u) maxRate = 8100u;
     if (maxRate != 8100u && maxRate != 5400u && maxRate != 2700u && maxRate != 1620u) maxRate = 2700u;
 
-    /* Training ladder: start at HBR2 (5400) for best signal integrity (4x5400=17.28Gbps covers 4K60 & 1440p120;
-     * 2x5400=8.64Gbps covers 1440p60 & 1080p120), try HBR3 (8100) only if sink advertises it on 2-lane,
-     * and gracefully step down rate and lane count (4 -> 2 -> 1) on marginal cables. */
+    // Descending payload, preferring more lanes at equal bandwidth. A marginal
+    // pair on a C/E cable can still carry 2xHBR2 (8.64 Gbit/s) before 4xRBR
+    // (5.184 Gbit/s). Reducing active lanes must not change the physical mux.
     struct TryCfg { uint32_t lanes; uint32_t rate; };
-    TryCfg tries[8] = {};
-    unsigned nTries = 0u;
-    auto pushTry = [&](uint32_t l, uint32_t r) {
-        if (l > maxLanes || r > maxRate || nTries >= 8u) return;
-        for (unsigned i = 0; i < nTries; ++i) {
-            if (tries[i].lanes == l && tries[i].rate == r) return;
-        }
-        tries[nTries++] = {l, r};
+    static constexpr TryCfg tries[] = {
+        {4, 5400}, {2, 8100}, {4, 2700}, {2, 5400}, {4, 1620},
+        {2, 2700}, {1, 5400}, {2, 1620}, {1, 2700}, {1, 1620},
     };
-    if (maxLanes == 4u) {
-        pushTry(4u, 5400u);
-        pushTry(4u, 2700u);
-        pushTry(4u, 1620u);
-        pushTry(2u, 5400u);
-        pushTry(2u, 2700u);
-        pushTry(2u, 1620u);
-    } else {
-        if (maxRate >= 8100u && maxLanes == 2u) pushTry(2u, 8100u);
-        pushTry(maxLanes, 5400u);
-        pushTry(maxLanes, 2700u);
-        pushTry(maxLanes, 1620u);
-        if (maxLanes == 2u) {
-            pushTry(1u, 5400u);
-            pushTry(1u, 2700u);
-        }
-    }
-
     dpCrashMark("dp:train");
-    bool trained = false;
-    for (unsigned i = 0; i < nTries && !trained; ++i) {
-        if (i > 0u) powerDownSourceLocked(true);
-        trained = trainLink(tries[i].rate, tries[i].lanes, reverse, enhanced, tps3);
+    bool trained = false, attempted = false;
+    for (const auto &cfg : tries) {
+        if (cfg.lanes > maxLanes || cfg.rate > maxRate) continue;
+        // As before, only attempt HBR3 on a two-lane link, and never without TPS4.
+        if (cfg.rate == 8100u && (maxLanes != 2u || !sinkSupportsTps4())) continue;
+        if (attempted) powerDownSourceLocked(true);
+        attempted = true;
+        if (trainLink(cfg.rate, cfg.lanes, reverse, enhanced, tps3)) {
+            trained = true;
+            break;
+        }
     }
     if (!trained) {
         gDp.stage = -4;
