@@ -244,6 +244,7 @@ struct Tb710fuDpPresentation {
     uint64_t startAbs;
 
     void reset() { shown = pending = -1; }
+    bool pins(unsigned slot) const { return shown == int(slot) || pending == int(slot); }
     bool submit(int slot, uint32_t iova, uint32_t stride, uint32_t w, uint32_t h,
                 bool black, uint64_t now) {
         if (!tb710fu_dp_dpu_flip(iova, stride, w, h, black)) return false;
@@ -256,6 +257,34 @@ struct Tb710fuDpPresentation {
         if (flushPending || current == frame) return false;
         shown = pending;
         pending = -1;
+        return true;
+    }
+};
+
+// IOMFB owns the cache on its command gate. A failed unmap must keep the
+// references alive, but the IOVA is no longer eligible for a cache hit.
+template <class Surface, class Memory>
+struct Tb710fuDpDirectSlot {
+    Surface *surface;
+    Memory *memory;
+    uint32_t iova;
+    uint64_t used;
+    bool uncached;
+
+    bool matches(const Surface *s, const Memory *m) const {
+        return iova && surface == s && memory == m;
+    }
+
+    template <class Map>
+    bool retire(const Tb710fuDpPresentation &display, unsigned index, unsigned base, Map map) {
+        if (!surface) return true;
+        if (display.pins(index)) return false;
+        iova = 0;
+        if (!map(base + index, nullptr, 0u)) return false;
+        memory->complete();
+        memory->release();
+        surface->release();
+        *this = {};
         return true;
     }
 };

@@ -251,13 +251,7 @@ static inline void extCrashMark(const char *tag) {
 
 static ::Tb710fuExternalDisplay *volatile gExtInstance = nullptr;
 
-struct ExtDirectSlot {
-    OSObject *surface;
-    IOMemoryDescriptor *memory;
-    uint32_t iova;
-    uint64_t used;
-    bool uncached;
-};
+using ExtDirectSlot = Tb710fuDpDirectSlot<OSObject, IOMemoryDescriptor>;
 
 } // namespace
 
@@ -410,6 +404,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     bool releaseScratchLocked(unsigned index) {
         auto &b = scratch[index];
         if (!b.buf) return true;
+        b.iova = 0; // Keep buf pinned, but require a successful unmap before reuse.
         if (!native_ufs_dpu_map(kExtScratchSlot[index], nullptr, 0u)) return false;
         b.buf->complete();
         OSSafeReleaseNULL(b.buf);
@@ -429,9 +424,8 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         }
         // Slot 11 is also the safe address for solid fill. It is never
         // resized while the old mode could be restored after a failed cut.
-        if (b.buf && tb710fu_dp_dpu_is_active() && (!index ||
-            presentation.shown == int(kExtDirectSlots + index) ||
-            presentation.pending == int(kExtDirectSlots + index))) return false;
+        if (b.buf && tb710fu_dp_dpu_is_active() &&
+            (!index || presentation.pins(kExtDirectSlots + index))) return false;
         if (!releaseScratchLocked(index)) return false;
         uint64_t allocBytes = bytes;
         if (allocBytes < (8ull << 20)) allocBytes = (8ull << 20);
@@ -503,51 +497,32 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     void releaseAllDirectSlotsLocked() {
         presentation.reset();
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
-            if (directSlots[k].surface) {
-                if (!native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0u)) {
-                    // Keep the descriptor pinned until unmap can be retried.
-                    printf("TB710FU ExtDisplay: retained mapped direct slot %u\n", k);
-                    continue;
-                }
-                if (directSlots[k].memory) {
-                    directSlots[k].memory->complete();
-                    OSSafeReleaseNULL(directSlots[k].memory);
-                }
-                OSSafeReleaseNULL(directSlots[k].surface);
-                directSlots[k] = {};
-            }
+            if (!directSlots[k].retire(presentation, k, kExtSmmuSlotBase, native_ufs_dpu_map))
+                printf("TB710FU ExtDisplay: retained mapped direct slot %u\n", k);
         }
     }
 
     int mapDirectSurfaceLocked(OSObject *surface, IOMemoryDescriptor *memory) {
         if (!surface || !memory || !pageList || !(native_ufs_dpu_state >> 31)) return -1;
         ++directClock;
-        for (unsigned k = 0; k < kExtDirectSlots; ++k) {
-            if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
-                directSlots[k].used = directClock;
-                return static_cast<int>(k);
-            }
-        }
         int pick = -1;
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
-            if (static_cast<int>(k) == presentation.shown || static_cast<int>(k) == presentation.pending) continue;
-            if (pick < 0 || !directSlots[k].surface ||
-                (directSlots[pick].surface && directSlots[k].used < directSlots[pick].used)) {
-                pick = static_cast<int>(k);
+            auto &cached = directSlots[k];
+            if (cached.matches(surface, memory)) {
+                cached.used = directClock;
+                return static_cast<int>(k);
             }
+            if (presentation.pins(k)) continue;
+            // Retry a retained descriptor in its own slot. Do not prepare it
+            // a second time if the previous mapping cannot be retired.
+            if (cached.memory == memory) { pick = int(k); break; }
+            if (pick < 0 || !cached.surface ||
+                (directSlots[pick].surface && cached.used < directSlots[pick].used))
+                pick = int(k);
         }
         if (pick < 0) return -1;
-
         ExtDirectSlot &slot = directSlots[pick];
-        if (slot.surface) {
-            if (!native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), nullptr, 0u)) {
-                return -1;
-            }
-            slot.memory->complete();
-            OSSafeReleaseNULL(slot.memory);
-            OSSafeReleaseNULL(slot.surface);
-            slot = {};
-        }
+        if (!slot.retire(presentation, unsigned(pick), kExtSmmuSlotBase, native_ufs_dpu_map)) return -1;
 
         const IOByteCount memLen = memory->getLength();
         if (!memLen || memLen > static_cast<IOByteCount>(kExtMaxPages) * 4096u) return -1;

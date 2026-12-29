@@ -1690,6 +1690,36 @@ static void testValidatedSwapSource() {
     printf("[PASS] testValidatedSwapSource (ready masks, fill, identity, drain and reuse)\n");
 }
 
+static void testDirectSlotLifetime() {
+    struct Backing {
+        unsigned completions, releases;
+        void complete() { ++completions; }
+        void release() { ++releases; }
+    } surface{}, memory{}, other{};
+    Tb710fuDpDirectSlot<Backing, Backing> slot{&surface, &memory, 0x22000000u, 42u, true};
+    Tb710fuDpPresentation p{};
+    unsigned attempts = 0;
+    auto unmap = [&](unsigned id, const uint64_t *pages, unsigned n) -> uint32_t {
+        assert(id == 9 && !pages && !n && !memory.releases && !surface.releases);
+        return ++attempts == 3 ? 0x22000000u : 0u;
+    };
+    p.shown = 1; p.pending = 2;
+    assert(!slot.retire(p, 1, 8, unmap));
+    p.shown = 2; p.pending = 1;
+    assert(!slot.retire(p, 1, 8, unmap));
+    assert(!attempts && slot.matches(&surface, &memory) && !slot.matches(&other, &memory));
+    p.pending = -1;
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!slot.retire(p, 1, 8, unmap));
+        assert(!slot.matches(&surface, &memory) && slot.surface == &surface && slot.memory == &memory);
+        assert(!slot.iova && !memory.completions && !memory.releases && !surface.releases);
+    }
+    assert(slot.retire(p, 1, 8, unmap) && slot.retire(p, 1, 8, unmap));
+    assert(attempts == 3 && !slot.memory && !slot.surface && !slot.iova);
+    assert(memory.completions == 1 && memory.releases == 1 && surface.releases == 1);
+    printf("[PASS] testDirectSlotLifetime (pin, failed unmap, cache miss, release once)\n");
+}
+
 static void testSubmissionAndWork() {
     using namespace Wire;
     auto &d = DpCtrl::gDp;
@@ -1927,6 +1957,7 @@ int main() {
     testStreamGuards();
     testLinkRetrain();
     testValidatedSwapSource();
+    testDirectSlotLifetime();
     testSubmissionAndWork();
     testP276Modes();
     testTimingGuards();
