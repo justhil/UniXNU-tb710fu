@@ -91,7 +91,6 @@ constexpr unsigned kExtDirectSlots        = 3u;
 constexpr unsigned kExtScratchSlot        = 11u;   /* slot 11: solid black / RGhA -> BGRA scratch */
 constexpr unsigned kExtMaxPages           = 8192u; /* 32 MiB per SMMU slot (>= 3840x2160x4) */
 constexpr unsigned kExtColorID            = 0x2000u;
-constexpr unsigned kExtTimingBase         = 0x2001u;
 constexpr unsigned kIOAVElementID         = 16u;
 constexpr unsigned kIOAVElementScore      = 24u;
 constexpr size_t   kRelbufClientsOffset   = 0x2098u;
@@ -318,9 +317,11 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     uint32_t activeTimingID;
     uint32_t activeWidth;
     uint32_t activeHeight;
+    uint32_t nativeWidth;
     uint8_t activeWidthCm;
     uint32_t vsyncHz;
     uint64_t vsyncInterval;
+    Tb710fuDpCadence cadence;
     uint32_t colorRemapMode;
 
     ExtSwapInfo swapInfo[kSwapInfoRing];
@@ -672,7 +673,8 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
 
     bool publishEdidPropertiesLocked() {
         Tb710fuDpTiming raw[TB710FU_DP_MAX_MODES] = {};
-        const unsigned rawCount = tb710fu_dp_get_modes(raw, TB710FU_DP_MAX_MODES);
+        Tb710fuDpTiming native = {};
+        const unsigned rawCount = tb710fu_dp_get_modes(raw, TB710FU_DP_MAX_MODES, &native);
         const uint32_t maxPclk = tb710fu_dp_max_pclk_khz();
 
         modeCount = 0u;
@@ -693,11 +695,11 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         }
         activeMode = modes[activeModeIdx];
         activeColorID = kExtColorID;
-        activeTimingID = static_cast<uint32_t>(kExtTimingBase + activeModeIdx);
+        activeTimingID = tb710fuDpTimingID(activeMode);
         activeWidth = activeMode.h_active;
         activeHeight = activeMode.v_active;
-        vsyncHz = activeMode.refresh_hz ? activeMode.refresh_hz : 60u;
-        nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
+        nativeWidth = native.h_active;
+        setCadenceLocked(activeMode);
 
         char mfg[4] = {};
         char name[16] = {};
@@ -756,7 +758,6 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
                     ? (static_cast<uint32_t>(m.h_blank) - m.h_front_porch - m.h_sync_width) : 16u;
                 const uint32_t vBp = (m.v_blank > m.v_front_porch + m.v_sync_width)
                     ? (static_cast<uint32_t>(m.v_blank) - m.v_front_porch - m.v_sync_width) : 4u;
-                const uint32_t hz = m.refresh_hz ? m.refresh_hz : 60u;
 
                 putW(4u,  hTotal);
                 putW(8u,  m.h_active);
@@ -769,12 +770,12 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
                 putW(44u, m.v_sync_width);
                 putW(48u, vBp);
                 putW(52u, m.v_front_porch);
-                putW(56u, hz << 16);
+                putW(56u, tb710fuDpCadence(m).hzQ16);
                 putW(68u, m.pixel_clock_khz * 1000u);
 
                 OSObject *te = native_legacy_ioav_timing(td, 2u, 4u);
                 if (!te) { timingsOk = false; break; }
-                const uint32_t tid = static_cast<uint32_t>(kExtTimingBase + i);
+                const uint32_t tid = tb710fuDpTimingID(m);
                 const uint32_t score = (i == activeModeIdx) ? 200000u : (100000u - i);
                 setElemId(te, tid, score);
                 native_legacy_ioav_timing_colors(te, timingColors);
@@ -806,9 +807,9 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
                 !attributes->setObject("SupportsStandby", kOSBooleanTrue) ||
                 !attributes->setObject("HasHDMILegacyEDIDInfo", kOSBooleanFalse) ||
                 !putNum(attributes, "ContinuousFrequencySupport", 3u) ||
-                !putNum(attributes, "NativeFormatHorizontalPixels", activeWidth) ||
-                !putNum(attributes, "NativeFormatVerticalPixels", activeHeight) ||
-                !putNum(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(activeWidth) << 16) / activeHeight) ||
+                !putNum(attributes, "NativeFormatHorizontalPixels", native.h_active) ||
+                !putNum(attributes, "NativeFormatVerticalPixels", native.v_active) ||
+                !putNum(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(native.h_active) << 16) / native.v_active) ||
                 !putNum(attributes, "HorizontalAttributesInMillimeters", physWmm) ||
                 !putNum(attributes, "VerticalAttributesInMillimeters", physHmm)) break;
             if (wCm && hCm) {
@@ -853,16 +854,15 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         return done;
     }
 
-    void updateRefreshRateLocked(uint32_t hz) {
-        vsyncHz = (hz >= 24u && hz <= 144u) ? hz : 60u;
-        nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
-        (void)native_legacy_set_refresh_properties(this);
-        __atomic_store_n(&gExtStats[3], vsyncHz, __ATOMIC_RELAXED);
+    void setCadenceLocked(const Tb710fuDpTiming &m) {
+        vsyncHz = m.refresh_hz ? m.refresh_hz : 60u;
+        cadence = tb710fuDpCadence(m);
+        nanoseconds_to_absolutetime(cadence.periodNs, &vsyncInterval);
     }
 
     void armFallbackVsyncLocked() {
         if (!fallbackVsyncTimer || !connected || !powered || stopping) return;
-        const uint32_t ms = (vsyncHz > 0u) ? (1000u / vsyncHz + 4u) : 20u;
+        const uint32_t ms = static_cast<uint32_t>(cadence.periodNs / 1000000ull) + 4u;
         fallbackVsyncTimer->setTimeoutMS(ms);
     }
 
@@ -997,7 +997,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         }
         uint64_t elapsedNs = 0ull;
         absolutetime_to_nanoseconds(nowAbs - presentation.startAbs, &elapsedNs);
-        const uint64_t timeoutNs = 3000000000ull / (vsyncHz ? vsyncHz : 60u) + 5000000ull;
+        const uint64_t timeoutNs = 3ull * cadence.periodNs + 5000000ull;
         if (elapsedNs >= timeoutNs) {
             __atomic_fetch_add(&gExtStats[22], 1u, __ATOMIC_RELAXED);
             failOutputLocked(-131);
@@ -1456,11 +1456,9 @@ public:
     IOReturn setDigitalOutMode(uint32_t colorID, uint32_t timingID) override {
         /* Invoked on IOMobileFramebufferLegacy's own command gate (set_digital_out_mode_gated). */
         if (colorID != kExtColorID) return kIOReturnBadArgument;
-        if (timingID < kExtTimingBase || timingID >= kExtTimingBase + modeCount) {
-            return kIOReturnBadArgument;
-        }
         if (stopping || !connected || !powered || outputFailed || pendingDpuStop) return kIOReturnNotReady;
-        const unsigned idx = timingID - static_cast<uint32_t>(kExtTimingBase);
+        unsigned idx = 0u;
+        while (idx < modeCount && tb710fuDpTimingID(modes[idx]) != timingID) ++idx;
         if (idx >= modeCount) return kIOReturnBadArgument;
         const Tb710fuDpTiming &m = modes[idx];
         if (activeTimingID == timingID && activeColorID == colorID && tb710fu_dp_dpu_is_active()) {
@@ -1491,7 +1489,9 @@ public:
         activeWidth = m.h_active;
         activeHeight = m.v_active;
         installBootDimensions(m.h_active, m.v_active);
-        updateRefreshRateLocked(m.refresh_hz ? m.refresh_hz : 60u);
+        setCadenceLocked(m);
+        (void)native_legacy_set_refresh_properties(this);
+        __atomic_store_n(&gExtStats[3], vsyncHz, __ATOMIC_RELAXED);
         setProperty("DisplayWidth", m.h_active, 32);
         setProperty("DisplayHeight", m.v_active, 32);
         setProperty("DPColorModeId", colorID, 32);
@@ -1505,7 +1505,7 @@ public:
 
     IOReturn getDotPitch(uint32_t *out) override {
         if (!out) return kIOReturnBadArgument;
-        const uint32_t wPx = activeWidth ? activeWidth : 1920u;
+        const uint32_t wPx = nativeWidth ? nativeWidth : activeWidth;
         const uint32_t wCm = activeWidthCm;
         const uint32_t dpi = wCm ? ((wPx * 254u + wCm * 50u) / (wCm * 100u)) : 96u;
         *out = (dpi >= 40u && dpi <= 400u) ? dpi : 96u;
@@ -1564,12 +1564,12 @@ public:
         presentation.reset();
         activeWidth = 1920u;
         activeHeight = 1080u;
-        vsyncHz = 60u;
+        nativeWidth = activeWidth;
+        setCadenceLocked({});
         activeColorID = kExtColorID;
-        activeTimingID = kExtTimingBase;
+        activeTimingID = 0u;
         colorRemapMode = 0u;
         powered = true;
-        nanoseconds_to_absolutetime(1000000000ull / 60ull, &vsyncInterval);
         installBootDimensions(activeWidth, activeHeight);
 
         if (!pageList) {
@@ -1719,10 +1719,8 @@ public:
     bool getRefreshAttributes(uint64_t *out, bool fixed) override {
         if (!out) return false;
         if (!native_legacy_parent_refresh_attributes(this, out, fixed)) return false;
-        const uint32_t hz = vsyncHz ? vsyncHz : 60u;
-        const uint64_t interval = (1ull << 32) / hz;
-        uint64_t machTime = 0ull;
-        nanoseconds_to_absolutetime((interval * 1000000000ull) >> 32, &machTime);
+        const uint64_t interval = cadence.periodQ32;
+        const uint64_t machTime = vsyncInterval;
         out[0] = interval;
         out[1] = machTime;
         if (fixed) {

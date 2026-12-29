@@ -24,7 +24,7 @@ typedef struct Tb710fuDpTiming {
     uint8_t  h_sync_neg;
     uint8_t  v_sync_neg;
     uint8_t  preferred;
-    uint8_t  pad;
+    uint8_t  timing_key; /* CTA VIC 1..127, EDID DTD slots 128..179 */
 } Tb710fuDpTiming;
 
 typedef void (*Tb710fuDpHotplugCb)(bool plug, void *ctx);
@@ -41,7 +41,7 @@ uint64_t tb710fu_dp_hotplug_token(void *ctx, bool plug);
 bool     tb710fu_dp_hotplug_token_current(void *ctx, uint64_t token);
 bool     tb710fu_dp_is_connected(void);
 uint32_t tb710fu_dp_max_pclk_khz(void);
-unsigned tb710fu_dp_get_modes(Tb710fuDpTiming *out, unsigned cap);
+unsigned tb710fu_dp_get_modes(Tb710fuDpTiming *out, unsigned cap, Tb710fuDpTiming *native);
 bool     tb710fu_dp_get_active_mode(Tb710fuDpTiming *out);
 unsigned tb710fu_dp_get_edid(uint8_t *out, unsigned cap);
 void     tb710fu_dp_get_identity(char mfg[4], uint16_t *product_id,
@@ -77,6 +77,29 @@ void     tb710fu_crash_mark(const char *tag) TB710FU_WEAK_IMPORT;
 size_t   tb710fu_crash_ring_copy(char *out, size_t cap, int live) TB710FU_WEAK_IMPORT;
 
 #ifdef __cplusplus
+}
+
+/* IOAV uses Q16.16 Hz; IOMFB uses Q32.32 seconds. Always derive both
+ * from the wire timing, never from the rounded menu label (e.g. 59.94). */
+struct Tb710fuDpCadence {
+    uint32_t hzQ16;
+    uint64_t periodQ32;
+    uint64_t periodNs;
+};
+
+static inline Tb710fuDpCadence tb710fuDpCadence(const Tb710fuDpTiming &m) {
+    const uint64_t clocks = (uint64_t)(m.h_active + m.h_blank) * (m.v_active + m.v_blank);
+    const uint64_t rate = (uint64_t)m.pixel_clock_khz * 1000u;
+    if (!clocks || !rate) return {60u << 16, (1ull << 32) / 60u, 1000000000ull / 60u};
+    return {(uint32_t)(((rate << 16) + clocks / 2u) / clocks),
+            ((clocks << 32) + rate / 2u) / rate,
+            (clocks * 1000000000ull + rate / 2u) / rate};
+}
+
+/* An index into the bandwidth-filtered list is not a persistent mode ID.
+ * Keep the same ID across retrains, even when e.g. 4K is filtered out. */
+static inline uint32_t tb710fuDpTimingID(const Tb710fuDpTiming &m) {
+    return 0x2100u + m.timing_key;
 }
 
 /* 26C5035r reuses the layer-disable bits for completion after validateSwap.

@@ -153,6 +153,7 @@ struct State {
     Tb710fuDpTiming modes[TB710FU_DP_MAX_MODES];
     unsigned modeCount;
     Tb710fuDpTiming activeMode;
+    Tb710fuDpTiming nativeMode;
     bool activeModeValid;
 
     uint32_t trainedRateMbps;
@@ -375,7 +376,8 @@ static bool parseDtd(const uint8_t d[18], Tb710fuDpTiming &m, bool preferred) {
 static bool modeFitsBudget(const Tb710fuDpTiming &m, uint32_t lanes, uint32_t rateMbps) {
     if (!m.h_active || !m.v_active || !m.pixel_clock_khz || !lanes || !rateMbps) return false;
     if (m.h_active < 640u || m.v_active < 480u || m.h_active > 3840u || m.v_active > 2160u ||
-        (m.h_active & 1u) || !m.h_sync_width || !m.v_sync_width ||
+        ((m.h_active | m.h_blank | m.h_front_porch | m.h_sync_width) & 1u) ||
+        !m.h_sync_width || !m.v_sync_width ||
         m.h_blank <= m.h_front_porch + m.h_sync_width ||
         m.v_blank <= m.v_front_porch + m.v_sync_width ||
         m.refresh_hz < 24u || m.refresh_hz > 144u) return false;
@@ -398,6 +400,24 @@ static uint32_t maxPclkForLinkKhz(uint32_t lanes, uint32_t rateMbps) {
 static Tb710fuDpTiming makeCeaMode(uint32_t vic) {
     Tb710fuDpTiming m = {};
     switch (vic) {
+    // Progressive RGB timings from CTA-861 (see linux/v4l2-dv-timings.h).
+    // A VIC is only published when present in a regular Video Data Block.
+    case 1u:  m = { 25175u,  640, 160,   16, 96,  480, 45, 10, 2, 60, 1, 1, 0, 0}; break;
+    case 2u: case 3u:
+              m = { 27000u,  720, 138,   16, 62,  480, 45,  9, 6, 60, 1, 1, 0, 0}; break;
+    case 17u: case 18u:
+              m = { 27000u,  720, 144,   12, 64,  576, 49,  5, 5, 50, 1, 1, 0, 0}; break;
+    case 19u: m = { 74250u, 1280, 700,  440, 40,  720, 30,  5, 5, 50, 0, 0, 0, 0}; break;
+    case 31u: m = {148500u, 1920, 720,  528, 44, 1080, 45,  4, 5, 50, 0, 0, 0, 0}; break;
+    case 32u: m = { 74250u, 1920, 830,  638, 44, 1080, 45,  4, 5, 24, 0, 0, 0, 0}; break;
+    case 33u: m = { 74250u, 1920, 720,  528, 44, 1080, 45,  4, 5, 25, 0, 0, 0, 0}; break;
+    case 34u: m = { 74250u, 1920, 280,   88, 44, 1080, 45,  4, 5, 30, 0, 0, 0, 0}; break;
+    case 41u: m = {148500u, 1280, 700,  440, 40,  720, 30,  5, 5,100, 0, 0, 0, 0}; break;
+    case 47u: m = {148500u, 1280, 370,  110, 40,  720, 30,  5, 5,120, 0, 0, 0, 0}; break;
+    case 64u: m = {297000u, 1920, 720,  528, 44, 1080, 45,  4, 5,100, 0, 0, 0, 0}; break;
+    case 93u: m = {297000u, 3840,1660, 1276, 88, 2160, 90,  8,10, 24, 0, 0, 0, 0}; break;
+    case 94u: m = {297000u, 3840,1440, 1056, 88, 2160, 90,  8,10, 25, 0, 0, 0, 0}; break;
+    case 96u: m = {594000u, 3840,1440, 1056, 88, 2160, 90,  8,10, 50, 0, 0, 0, 0}; break;
     case 97u: /* 3840x2160@60 */
         m = {594000u, 3840, 560, 176, 88, 2160, 90, 8, 10, 60, 0, 0, 0, 0};
         break;
@@ -414,8 +434,9 @@ static Tb710fuDpTiming makeCeaMode(uint32_t vic) {
         m = {74250u, 1280, 370, 110, 40, 720, 30, 5, 5, 60, 0, 0, 0, 0};
         break;
     default:
-        break;
+        return m;
     }
+    m.timing_key = (uint8_t)vic;
     return m;
 }
 
@@ -449,16 +470,40 @@ static bool matchesSelection(const Tb710fuDpTiming &m) {
     }
 }
 
-static void addModeUnique(Tb710fuDpTiming *list, unsigned &count, const Tb710fuDpTiming &cand,
-                          uint32_t lanes, uint32_t rateMbps) {
-    if (!matchesSelection(cand) || !modeFitsBudget(cand, lanes, rateMbps)) return;
+static bool isBetterPreferred(const Tb710fuDpTiming &a, const Tb710fuDpTiming &b) {
+    // Keep 4K24/30 selectable, but prefer a desktop-rate mode when available.
+    const bool a60 = a.refresh_hz >= 59u, b60 = b.refresh_hz >= 59u;
+    if (a60 != b60) return a60;
+    const uint32_t aArea = (uint32_t)a.h_active * a.v_active;
+    const uint32_t bArea = (uint32_t)b.h_active * b.v_active;
+    if (aArea != bArea) return aArea > bArea;
+    if (a.preferred != b.preferred) return a.preferred != 0;
+    // At equal size, the validated CTA60 path is a better dock default than
+    // a high-refresh or reduced-blanking variant. Do not hide those variants.
+    if (gDp.isBranchConverter) {
+        const auto cta = makeCeaMode(16);
+        const bool ca = sameTiming(a, cta), cb = sameTiming(b, cta);
+        if (ca != cb) return ca;
+    }
+    return a.refresh_hz > b.refresh_hz;
+}
+
+static void addModeUnique(Tb710fuDpTiming m, uint32_t lanes, uint32_t rateMbps) {
+    // Native panel geometry is independent of the current cable budget.
+    if (m.preferred && !gDp.nativeMode.h_active) gDp.nativeMode = m;
+    if (!matchesSelection(m) || !modeFitsBudget(m, lanes, rateMbps)) return;
+    auto *list = gDp.modes;
+    unsigned &count = gDp.modeCount;
+    unsigned worst = 0;
     for (unsigned i = 0; i < count; ++i) {
-        if (sameTiming(list[i], cand)) {
-            if (cand.preferred) list[i].preferred = 1u;
+        if (sameTiming(list[i], m)) {
+            if (m.preferred) list[i].preferred = 1u;
             return;
         }
+        if (isBetterPreferred(list[worst], list[i])) worst = i;
     }
-    if (count < TB710FU_DP_MAX_MODES) list[count++] = cand;
+    if (count < TB710FU_DP_MAX_MODES) list[count++] = m;
+    else if (isBetterPreferred(m, list[worst])) list[worst] = m;
 }
 
 static void parseEdidIdentity(const uint8_t e[128]) {
@@ -491,75 +536,84 @@ static void parseEdidIdentity(const uint8_t e[128]) {
     }
 }
 
-static bool isBetterPreferred(const Tb710fuDpTiming &a, const Tb710fuDpTiming &b) {
-    const bool a60 = (a.refresh_hz >= 55u);
-    const bool b60 = (b.refresh_hz >= 55u);
-    if (a60 != b60) return a60;
-    const uint64_t aArea = (uint64_t)a.h_active * (uint64_t)a.v_active;
-    const uint64_t bArea = (uint64_t)b.h_active * (uint64_t)b.v_active;
-    if (aArea != bArea) return aArea > bArea;
-    return a.refresh_hz > b.refresh_hz;
+// The sink's HDMI VSDB and the DP branch are independent limits. HDMI
+// Forum VSDB overrides the legacy VSDB; neither can raise the branch cap.
+static uint32_t edidTmdsKhz() {
+    uint32_t legacy = 0, forum = 0;
+    for (unsigned off = 128u; off + 128u <= gDp.edidLen; off += 128u) {
+        const auto *e = gDp.edidRaw + off;
+        if (e[0] != 2 || e[1] < 3 || e[2] > 127) continue;
+        for (unsigned p = 4; p < e[2];) {
+            const uint8_t header = e[p++];
+            const unsigned len = header & 31u;
+            if (p + len > e[2]) break;
+            const auto *v = e + p;
+            if ((header >> 5) == 3u) {
+                if (len >= 7 && v[0] == 3 && v[1] == 12 && v[2] == 0) legacy = v[6];
+                if (len >= 5 && v[0] == 0xd8 && v[1] == 0x5d && v[2] == 0xc4) forum = v[4];
+            }
+            p += len;
+        }
+    }
+    return (forum ? forum : legacy) * 5000u;
 }
 
 static void collectModesForLink(uint32_t lanes, uint32_t rateMbps) {
     gDp.modeCount = 0u;
     gDp.activeModeValid = false;
     gDp.activeMode = {};
+    gDp.nativeMode = {};
     if (gDp.edidLen >= 128u) {
-        /* 1. Block 0 DTDs (slot 0 is EDID native preferred timing) */
-        for (int off = 54; off <= 108; off += 18) {
-            Tb710fuDpTiming cand = {};
-            if (parseDtd(gDp.edidRaw + off, cand, off == 54)) {
-                addModeUnique(gDp.modes, gDp.modeCount, cand, lanes, rateMbps);
+        for (unsigned off = 54; off <= 108; off += 18) {
+            Tb710fuDpTiming m = {};
+            const bool preferred = off == 54 && (gDp.edidRaw[24] & 2u);
+            if (parseDtd(gDp.edidRaw + off, m, preferred)) {
+                m.timing_key = (uint8_t)(128u + (off - 54) / 18);
+                addModeUnique(m, lanes, rateMbps);
             }
         }
-        /* 2. CEA-861 extension blocks (Block 1..3) */
-        const unsigned blocks = gDp.edidLen / 128u;
-        for (unsigned blk = 1u; blk < blocks; ++blk) {
-            const uint8_t *eb = gDp.edidRaw + blk * 128u;
-            if (eb[0] != 0x02u || eb[1] < 0x03u) continue;
-            const uint32_t dtdOff = eb[2];
-            if (dtdOff > 4u && dtdOff <= 127u) {
-                uint32_t p = 4u;
-                while (p < dtdOff) {
-                    const uint8_t hdr = eb[p++];
-                    const uint8_t tag = (hdr >> 5) & 0x07u;
-                    const uint8_t len = hdr & 0x1fu;
-                    if (p + len > dtdOff) break;
-                    if (tag == 2u) {
-                        for (uint32_t i = 0; i < len; ++i) {
-                            const uint8_t vic = eb[p + i] & 0x7fu;
-                            const Tb710fuDpTiming cand = makeCeaMode(vic);
-                            if (cand.h_active) addModeUnique(gDp.modes, gDp.modeCount, cand, lanes, rateMbps);
-                        }
+        for (unsigned blk = 1u; blk < gDp.edidLen / 128u; ++blk) {
+            const auto *eb = gDp.edidRaw + blk * 128u;
+            if (eb[0] != 2 || eb[1] < 3 || eb[2] < 4 || eb[2] > 127) continue;
+            const unsigned dtdOff = eb[2];
+            for (unsigned p = 4; p < dtdOff;) {
+                const uint8_t header = eb[p++];
+                const unsigned len = header & 31u;
+                if (p + len > dtdOff) break;
+                // Only normal SVDs carry RGB. 193..253 are extended VICs,
+                // not native-bit aliases. Never promote a YCbCr420-only VIC.
+                if ((header >> 5) == 2u) {
+                    for (unsigned i = 0; i < len; ++i) {
+                        const uint8_t svd = eb[p+i];
+                        if (svd >= 193u) continue;
+                        auto m = makeCeaMode(svd & 0x7fu);
+                        if (!m.h_active) continue;
+                        m.preferred = (svd & 0x80u) != 0;
+                        addModeUnique(m, lanes, rateMbps);
                     }
-                    p += len;
                 }
+                p += len;
             }
-            if (dtdOff >= 4u) {
-                for (uint32_t off = dtdOff; off + 18u <= 127u; off += 18u) {
-                    Tb710fuDpTiming cand = {};
-                    if (parseDtd(eb + off, cand, false)) {
-                        addModeUnique(gDp.modes, gDp.modeCount, cand, lanes, rateMbps);
-                    }
+            unsigned idx = 0;
+            for (unsigned off = dtdOff; off + 18u <= 127u; off += 18u, ++idx) {
+                Tb710fuDpTiming m = {};
+                if (parseDtd(eb + off, m, idx < (eb[3] & 15u))) {
+                    m.timing_key = (uint8_t)(128u + 16u * blk + idx);
+                    addModeUnique(m, lanes, rateMbps);
                 }
             }
         }
     }
-    // Missing/unusable EDID is not permission to exceed either link or bridge budget.
-    if (!gDp.modeCount) {
-        addModeUnique(gDp.modes, gDp.modeCount, makeCeaMode(16u), lanes, rateMbps);
-        addModeUnique(gDp.modes, gDp.modeCount, makeCeaMode(4u), lanes, rateMbps);
+    // Only a missing EDID or an explicit diagnostic permits synthetic CTA.
+    // A valid EDID with no supported RGB timings is not a missing EDID.
+    if (!gDp.modeCount && (gDp.edidLen < 128u || gDp.forceMode)) {
+        addModeUnique(makeCeaMode(16u), lanes, rateMbps);
+        addModeUnique(makeCeaMode(4u), lanes, rateMbps);
     }
     if (!gDp.modeCount) return;
     unsigned best = 0;
-    const bool preferCta = gDp.isBranchConverter && lanes <= 2u;
-    const auto vic16 = makeCeaMode(16u);
-    for (unsigned i = 0; i < gDp.modeCount; ++i) {
-        const auto &m = gDp.modes[i];
-        if (preferCta && sameTiming(m, vic16)) { best = i; break; }
-        const auto &b = gDp.modes[best];
-        if (m.preferred != b.preferred ? m.preferred : isBetterPreferred(m, b)) best = i;
+    for (unsigned i = 1; i < gDp.modeCount; ++i) {
+        if (isBetterPreferred(gDp.modes[i], gDp.modes[best])) best = i;
     }
     if (gDp.forceMode) {
         gDp.modes[0] = gDp.modes[best];
@@ -568,6 +622,7 @@ static void collectModesForLink(uint32_t lanes, uint32_t rateMbps) {
     }
     for (unsigned i = 0; i < gDp.modeCount; ++i) gDp.modes[i].preferred = (i == best);
     gDp.activeMode = gDp.modes[best];
+    if (!gDp.nativeMode.h_active) gDp.nativeMode = gDp.activeMode;
     gDp.activeModeValid = true;
 }
 
@@ -914,9 +969,8 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
     if (!matchesSelection(m) || !modeFitsBudget(m, gDp.trainedLanes, gDp.trainedRateMbps))
         return failStreamLocked(-126);
     const bool single = singlePixelDock(m);
-    const uint32_t interfaceKhz = single ? m.pixel_clock_khz : m.pixel_clock_khz / 2u;
     uint32_t pixM = 0u, pixN = 0u;
-    if (!DpPhy::configurePixelClock(interfaceKhz, gDp.trainedRateMbps, &pixM, &pixN, single))
+    if (!DpPhy::configurePixelClock(m.pixel_clock_khz, gDp.trainedRateMbps, &pixM, &pixN, single))
         return failStreamLocked(-120);
     wr(kP0 + kRegDscDto, 0u);
 
@@ -1128,6 +1182,7 @@ static bool finishDisconnectHardwareLocked() {
     gDp.lastErr = gDp.faultHold;
     gDp.edidLen = 0;
     gDp.modeCount = 0;
+    gDp.nativeMode = {};
     gDp.activeModeValid = false;
     gDp.bistActive = false;
     gDp.dpuRestarting = false;
@@ -1252,6 +1307,11 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
         gDp.heightCm = 0;
     }
 
+    if (gDp.isBranchConverter) {
+        const uint32_t sinkLimit = edidTmdsKhz();
+        if (sinkLimit && (!gDp.sinkMaxTmdsKhz || sinkLimit < gDp.sinkMaxTmdsKhz))
+            gDp.sinkMaxTmdsKhz = sinkLimit;
+    }
     uint32_t maxLanes = gDp.dpcd[2] & 0x1fu;
     const uint32_t hostMaxLanes = dpOnly4Lane ? 4u : 2u;
     if (maxLanes > hostMaxLanes) maxLanes = hostMaxLanes;
@@ -1405,7 +1465,7 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              "wcd=(rc=%d err=%x aux=%d usb=%d regs=%02x/%02x/%02x/%02x) "
              "phy=(aux=%d pll=%d dp4=%d) auxdbg=(rc=%d int=%x st=%x py=%x pd=%x ov=%x md=%x tc=%x ac=%x ld=%x ca=%x rev=%d af=%d) "
              "dpcd=(%02x,%02x,%02x br=%d/%uk s205=%02x) tr=(r=%u st=%02x.%02x.%02x.%02x.%02x.%02x ml=%x i2=%x) "
-             "edid=(len=%u mfg=%s name=%s modes=%u act=%ux%u@%u pclk=%ukHz) "
+             "edid=(len=%u mfg=%s name=%s modes=%u act=%ux%u@%u pclk=%ukHz native=%ux%u rateQ16=%u) "
              "link=(%ux%uMbps sw=%u pre=%u) bist=%d "
              "dpu=(active=%d dual=%d frames=%u flips=%u errs=%u pctl=%x g=%x fl=%x fp=%x ln=%u a=%x op=%x) "
              "ext=(conn=%u %ux%u@%u tid=%u ok=%u rej=%u/%u flip=%u ret=%u vs=%u hp=%u irq=%u p=%u/%u/%u/%u px=%u/%u:%08x/%08x) "
@@ -1428,6 +1488,8 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              gDp.edidLen, gDp.mfg[0] ? gDp.mfg : "none", gDp.monitorName[0] ? gDp.monitorName : "none",
              gDp.modeCount, gDp.activeMode.h_active, gDp.activeMode.v_active,
              gDp.activeMode.refresh_hz, gDp.activeMode.pixel_clock_khz,
+             gDp.nativeMode.h_active, gDp.nativeMode.v_active,
+             gDp.activeModeValid ? tb710fuDpCadence(gDp.activeMode).hzQ16 : 0u,
              gDp.trainedLanes, gDp.trainedRateMbps, gDp.swingLvl, gDp.preLvl,
              gDp.bistActive ? 1 : 0,
              DpScanout::isActive() ? 1 : 0, DpScanout::gScanout.dual ? 1 : 0,
@@ -1861,9 +1923,10 @@ uint32_t tb710fu_dp_max_pclk_khz(void) {
     return p;
 }
 
-unsigned tb710fu_dp_get_modes(Tb710fuDpTiming *out, unsigned cap) {
+unsigned tb710fu_dp_get_modes(Tb710fuDpTiming *out, unsigned cap, Tb710fuDpTiming *native) {
     if (!out || !cap || !DpCtrl::gDp.lock) return 0u;
     IOLockLock(DpCtrl::gDp.lock);
+    if (native) *native = DpCtrl::gDp.nativeMode;
     const unsigned n = (DpCtrl::gDp.modeCount < cap) ? DpCtrl::gDp.modeCount : cap;
     for (unsigned i = 0; i < n; ++i) out[i] = DpCtrl::gDp.modes[i];
     IOLockUnlock(DpCtrl::gDp.lock);

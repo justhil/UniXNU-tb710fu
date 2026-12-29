@@ -536,16 +536,18 @@ static void testDpPhy() {
 
     /* 5. Pixel clock M/N/D math for widebus (pclk/2) from 1350 MHz VCO_DIV */
     uint32_t m = 0, n = 0;
-    assert(DpPhy::configurePixelClock(148500u / 2u, 5400u, &m, &n));
+    assert(DpPhy::configurePixelClock(148500u, 5400u, &m, &n));
     assert(m == 11u && n == 200u); /* 74250 / 1350000 = 11 / 200 exact */
     assert(mmio32(0x0af00000ULL + 0x818cu + 0x08u) == 11u);
     assert(mmio32(0x0af00000ULL + 0x818cu + 0x0cu) == ((~(200u - 11u)) & 0xffffu));
     assert(mmio32(0x0af00000ULL + 0x818cu + 0x10u) == ((~200u) & 0xffffu));
 
-    assert(DpPhy::configurePixelClock(533250u / 2u, 5400u, &m, &n));
+    assert(DpPhy::configurePixelClock(533250u, 5400u, &m, &n));
     assert(m > 0u && n > m);
     assert(std::fabs((double)m / (double)n - (266625.0 / 1350000.0)) < 1e-6);
 
+    assert(DpPhy::configurePixelClock(25175u, 5400u, &m, &n));
+    assert(m == 337u && n == 36143u); // closest 16-bit fraction to 1007/108000
     printf("[PASS] testDpPhy (AUX tuple fix, QMP v6 auxClear, 2L/4L SPARE0, widebus pixel MND)\n");
 }
 
@@ -719,12 +721,11 @@ static void testEdidStreamAndHotplug() {
     assert(DpCtrl::gDp.modeCount >= 2u);
     assert(DpCtrl::gDp.activeMode.h_active == 2560u && DpCtrl::gDp.activeMode.v_active == 1440u);
 
-    /* 2-lane active DP->HDMI dock branch converter: 1920x1080@60 CEA VIC 16 preferred on first plug,
-     * while 2560x1440@60 remains available in the mode list (unless sinkMaxTmdsKhz caps below 241.5 MHz) */
+    /* The dock is a bandwidth constraint, not a hardcoded VIC 16 preference. */
     DpCtrl::gDp.isBranchConverter = true;
     DpCtrl::gDp.sinkMaxTmdsKhz = 300000u;
     DpCtrl::collectModesForLink(2u, 5400u);
-    assert(DpCtrl::gDp.activeMode.h_active == 1920u && DpCtrl::gDp.activeMode.v_active == 1080u);
+    assert(DpCtrl::gDp.activeMode.h_active == 2560u && DpCtrl::gDp.activeMode.v_active == 1440u);
     bool has1440 = false;
     for (unsigned i = 0; i < DpCtrl::gDp.modeCount; ++i) {
         if (DpCtrl::gDp.modes[i].h_active == 2560u && DpCtrl::gDp.modes[i].v_active == 1440u) has1440 = true;
@@ -832,10 +833,12 @@ static std::string readFileText(const char *path) {
 static void testGopSupportStartAndExtAbiInvariants() {
     /* 1. Verify Q32.32 getRefreshAttributes math for 60 / 120 / 144 Hz */
     for (uint32_t hz : {60u, 120u, 144u}) {
-        const uint64_t interval = (1ull << 32) / hz;
-        const uint64_t ns = (interval * 1000000000ull) >> 32;
-        const uint64_t expectedNs = 1000000000ull / hz;
-        assert(ns <= expectedNs && expectedNs - ns <= 2ull);
+        auto m = DpCtrl::makeCeaMode(16);
+        m.pixel_clock_khz = 2475u * hz;
+        const auto cadence = tb710fuDpCadence(m);
+        assert(cadence.hzQ16 == hz << 16);
+        assert(cadence.periodQ32 == ((1ull << 32) + hz / 2u) / hz);
+        assert(cadence.periodNs == (1000000000ull + hz / 2u) / hz);
     }
 
     /* 2. Verify shared SPI 83 bit 27 (internal INTF_1) & bit 25 (external INTF_0) mask isolation */
@@ -867,7 +870,9 @@ static void testGopSupportStartAndExtAbiInvariants() {
     /* External display MUST NOT advertise NativeRGB=16 (triggers 'b3a8' WindowServer crash) */
     assert(extDisp.find("native_legacy_ioav_color(2u, 8u, 0u, 0u, 0u, 1u, false") != std::string::npos);
     /* External display MUST use Q32.32 interval in getRefreshAttributes */
-    assert(extDisp.find("(1ull << 32) / hz") != std::string::npos);
+    assert(extDisp.find("const uint64_t interval = cadence.periodQ32") != std::string::npos);
+    assert(extDisp.find("nanoseconds_to_absolutetime(cadence.periodNs, &vsyncInterval)") != std::string::npos);
+    assert(extDisp.find("NativeFormatHorizontalPixels\", native.h_active") != std::string::npos);
     /* Slot 462 (collectCompletionReports) MUST dispatch swap_info + relbufinfo on macOS 26C5035r */
     const auto posCollect = extDisp.find("IOReturn collectCompletionReports(uint32_t swapID");
     const auto posCrc = extDisp.find("IOReturn notifyCrcReady(");
@@ -895,7 +900,7 @@ static void testGopSupportStartAndExtAbiInvariants() {
     /* Exact 26C5035r 80-byte IOAVVideoTimingElement layout & timingStandard=4 (black-screen fix) */
     assert(extDisp.find("putW(8u,  m.h_active)") != std::string::npos);
     assert(extDisp.find("putW(40u, m.v_active)") != std::string::npos);
-    assert(extDisp.find("putW(56u, hz << 16)") != std::string::npos);
+    assert(extDisp.find("putW(56u, tb710fuDpCadence(m).hzQ16)") != std::string::npos);
     assert(extDisp.find("putW(68u, m.pixel_clock_khz * 1000u)") != std::string::npos);
     assert(extDisp.find("native_legacy_ioav_timing(td, 2u, 4u)") != std::string::npos);
     /* Proper Chromaticity RGB + DefaultWhitePoint + PreferredTimingElements + NO bare IODisplayConnect child */
@@ -1290,7 +1295,11 @@ static void testDockTiming() {
         if (i == 3) d.trainedRateMbps = 2700;
         if (i == 4) d.muxCtrl = 2;
         auto m = DpCtrl::makeCeaMode(i == 5 ? 63 : 16);
-        if (i == 6) ++m.h_front_porch;
+        if (i == 6) {
+            ++m.h_front_porch;
+            assert(!DpCtrl::modeFitsBudget(m, 2, 5400)); // no half-clock porches on widebus
+            ++m.h_front_porch; // still not VIC 16; now representable in two-pixel clocks
+        }
         if (i == 7) d.pinAssignment = 5;
         if (i == 8) d.pinAssignment = 6;
         if (i == 9) m = DpCtrl::makeCeaMode(4);
@@ -1432,6 +1441,157 @@ static void testStreamGuards() {
     assert(!DpScanout::isActive() && !DpPhy::gPhy.pixelClkOn);
     IOLockFree(d.lock); d.lock = nullptr;
     printf("[PASS] testStreamGuards (video edge, first frame, sink, TPG, drain, failed retrain)\n");
+}
+
+// P276MV via the TB710FU dock. Serial fields redacted, base checksum recomputed.
+static void testP276Modes() {
+    static constexpr uint8_t edid[256] = {
+        0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x31, 0x03, 0xfc, 0x90, 0x00, 0x00, 0x00, 0x00,
+        0x15, 0x23, 0x01, 0x03, 0x80, 0x3c, 0x22, 0x78, 0x0b, 0x23, 0x25, 0xaf, 0x4e, 0x38, 0xb9, 0x27,
+        0x0b, 0x50, 0x54, 0xa5, 0x4b, 0x00, 0x81, 0x80, 0x81, 0xc0, 0xa9, 0xc0, 0xd1, 0xc0, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xe2, 0xd1, 0x00, 0x8c, 0xf0, 0x70, 0x5a, 0x80, 0x68, 0x08,
+        0x8a, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x30,
+        0xa0, 0x6c, 0xff, 0x95, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc,
+        0x00, 0x50, 0x32, 0x37, 0x36, 0x4d, 0x56, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x01, 0x12,
+        0x02, 0x03, 0x43, 0xf3, 0x4e, 0x01, 0x02, 0x03, 0x04, 0x90, 0x11, 0x12, 0x13, 0x1f, 0x3f, 0x00,
+        0x61, 0x00, 0x5f, 0x23, 0x09, 0x07, 0x07, 0x83, 0x01, 0x00, 0x00, 0x67, 0x03, 0x0c, 0x00, 0x10,
+        0x00, 0x38, 0x42, 0x6d, 0xd8, 0x5d, 0xc4, 0x01, 0x78, 0x80, 0x63, 0x00, 0x00, 0x00, 0xc3, 0x64,
+        0x21, 0xe3, 0x05, 0xc0, 0x01, 0xe6, 0x06, 0x07, 0x01, 0x8f, 0x89, 0x09, 0xe2, 0x00, 0xff, 0xe3,
+        0x0f, 0x00, 0x2c, 0x6a, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0x00, 0x55,
+        0x50, 0x21, 0x00, 0x00, 0x1a, 0x6f, 0xc2, 0x00, 0xa0, 0xa0, 0xa0, 0x55, 0x50, 0x30, 0x20, 0x35,
+        0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a, 0xa6, 0x53, 0x0a, 0xa0, 0x50, 0x76, 0x25, 0x30, 0x30,
+        0x20, 0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
+    };
+    auto &d = DpCtrl::gDp;
+    d = {};
+    std::memcpy(d.edidRaw, edid, sizeof(edid));
+    d.edidLen = sizeof(edid);
+    d.isBranchConverter = true;
+    d.sinkMaxTmdsKhz = 600000;
+    for (unsigned off : {0u, 128u}) {
+        uint8_t sum = 0;
+        for (unsigned i = 0; i < 128; i++) sum += edid[off + i];
+        assert(!sum);
+    }
+    DpCtrl::collectModesForLink(2, 5400);
+    assert(d.activeModeValid && d.activeMode.pixel_clock_khz == 241700);
+    assert(d.activeMode.h_active == 2560 && d.activeMode.v_active == 1440);
+    auto count = [&](unsigned w, unsigned h, unsigned hz) {
+        unsigned hits = 0, preferred = 0;
+        for (unsigned i = 0; i < d.modeCount; ++i) {
+            const auto &m = d.modes[i];
+            hits += m.h_active == w && m.v_active == h && m.refresh_hz == hz;
+            preferred += m.preferred;
+            assert(!m.preferred || DpCtrl::sameTiming(m, d.activeMode));
+        }
+        assert(preferred == 1);
+        return hits;
+    };
+    assert(count(3840, 2160, 60) == 0 && count(2560, 1440, 120) == 0);
+    assert(count(3840, 2160, 30) == 1 && count(1920, 1080, 120) == 1);
+    assert(count(1280, 720, 50) == 1 && count(1920, 1080, 50) == 1);
+    assert(count(1920, 1080, 60) == 1 && count(1280, 720, 60) == 1);
+    d.lock = IOLockAlloc();
+    Tb710fuDpTiming list[TB710FU_DP_MAX_MODES] = {}, native = {};
+    const unsigned n = tb710fu_dp_get_modes(list, TB710FU_DP_MAX_MODES, &native);
+    assert(n == d.modeCount && n && native.h_active == 3840 && native.v_active == 2160);
+    assert(native.pixel_clock_khz == 537300 && DpCtrl::edidTmdsKhz() == 600000);
+    IOLockFree(d.lock); d.lock = nullptr;
+    const auto qhdID = tb710fuDpTimingID(d.activeMode);
+    const auto qhd = tb710fuDpCadence(d.activeMode);
+    assert(qhd.hzQ16 == 3932173 && qhd.periodNs == 16666612);
+    for (unsigned i = 0; i < n; ++i) {
+        assert(list[i].pixel_clock_khz <= 342000 && list[i].timing_key);
+        for (unsigned j = 0; j < i; ++j) {
+            assert(tb710fuDpTimingID(list[i]) != tb710fuDpTimingID(list[j]));
+            assert(!DpCtrl::sameTiming(list[i], list[j]));
+        }
+    }
+    // A diagnostic force changes the transmitted mode, never the panel's native geometry.
+    d.forceMode = 11;
+    DpCtrl::collectModesForLink(2, 5400);
+    assert(d.modeCount == 1 && d.activeMode.h_active == 1920 && d.nativeMode.h_active == 3840);
+    d.forceMode = 0;
+    d.sinkMaxTmdsKhz = 165000;
+    DpCtrl::collectModesForLink(2, 5400);
+    assert(DpCtrl::sameTiming(d.activeMode, DpCtrl::makeCeaMode(16)));
+    assert(!count(1920, 1080, 120) && !count(2560, 1440, 60));
+    d.isBranchConverter = false;
+    d.sinkMaxTmdsKhz = 0;
+    DpCtrl::collectModesForLink(4, 5400);
+    assert(d.activeMode.pixel_clock_khz == 537300 && count(2560, 1440, 120) == 1);
+    assert(!count(1290, 886, 160));
+    bool qhdFound = false;
+    for (unsigned i = 0; i < d.modeCount; ++i) {
+        const auto &m = d.modes[i];
+        if (m.pixel_clock_khz == 241700) {
+            assert(qhdID == tb710fuDpTimingID(m));
+            qhdFound = true;
+        }
+        if (m.pixel_clock_khz == 497750) {
+            const auto rate = tb710fuDpCadence(m);
+            assert(rate.hzQ16 != (120u << 16));
+            assert(rate.periodNs == 8333501);
+        }
+    }
+    assert(qhdFound);
+    // Use an advertised-only 4K base DTD: no invented 1080p fallback.
+    d.edidLen = 128;
+    DpCtrl::collectModesForLink(2, 5400);
+    assert(!d.modeCount && !d.activeModeValid);
+    // Next sink: CTA native bit + reserved aliases + Y420-only. Don't leak native 4K.
+    d = {};
+    d.edidLen = 256;
+    const uint8_t cea[] = {2,3,13,0, 0x45,0x90,0xdf,0xe1,2,3, 0xe2,0x0e,97};
+    std::memcpy(d.edidRaw + 128, cea, sizeof(cea));
+    DpCtrl::collectModesForLink(4, 5400);
+    assert(d.modeCount == 2 && d.nativeMode.h_active == 1920);
+    assert(count(1920,1080,60) == 1 && count(720,480,60) == 1);
+    const auto ntsc = tb710fuDpCadence(DpCtrl::makeCeaMode(2));
+    assert(ntsc.hzQ16 == 3928232 && ntsc.periodNs == 16683333);
+    assert(ntsc.periodQ32 == 71654371ull);
+    // Never manufacture RGB timings for an EDID containing only Y420 video.
+    d.edidRaw[130] = 7;
+    std::memcpy(d.edidRaw + 132, cea + 10, 3);
+    DpCtrl::collectModesForLink(2, 5400);
+    assert(!d.modeCount && !d.activeModeValid);
+
+    // Drive every published mode through the actual clock, MSA, DPU and
+    // first-frame code, not just through the EDID bandwidth predicate.
+    for (unsigned lanes : {2u, 4u}) {
+        initStreamTest();
+        d.trainedLanes = lanes;
+        d.isBranchConverter = lanes == 2;
+        d.muxCtrl = lanes == 2 ? 3 : 2;
+        d.pinAssignment = lanes == 2 ? 4 : 5;
+        Wire::bus.train = d.enhancedFraming = true;
+        std::memcpy(d.edidRaw, edid, sizeof(edid));
+        d.edidLen = sizeof(edid);
+        DpCtrl::collectModesForLink(lanes, 5400);
+        assert(d.modeCount == (lanes == 2 ? 10u : 13u));
+        for (unsigned i = 0; i < d.modeCount; ++i) {
+            const auto &m = d.modes[i];
+            const unsigned total = m.h_active + m.h_blank;
+            const unsigned lines = m.v_active + m.v_blank;
+            const unsigned div = (lanes == 2 && (m.timing_key == 4 || m.timing_key == 16)) ? 1 : 2;
+            Wire::bus.frameUs = (tb710fuDpCadence(m).periodNs + 999) / 1000;
+            assert(tb710fu_dp_dpu_start(&m, 0x26000000u, (m.h_active * 4u + 63u) & ~63u, true));
+            assert(d.stage == 5 && d.firstFrame && DpCtrl::sameTiming(m, d.activeMode));
+            assert(mmio32(Wire::dp + 0x101c) == ((lines << 16) | total));
+            assert(mmio32(Wire::dp + 0x1028) == ((unsigned(m.v_active) << 16) | m.h_active));
+            assert(mmio32(Wire::intf + 0x0c) == (total / div) * lines);
+            assert(mmio32(Wire::intf + 0x34) - mmio32(Wire::intf + 0x24) == m.h_blank / div);
+            const uint64_t programmed = uint64_t(mmio32(0x0af08194)) * 1350000u * div;
+            const uint64_t requested = uint64_t(0xffffu ^ mmio32(0x0af0819c)) * m.pixel_clock_khz;
+            const auto error = programmed > requested ? programmed - requested : requested - programmed;
+            assert(requested && error * 1000000ull <= requested);
+            assert(tb710fu_dp_dpu_stop() && !DpScanout::isActive() && !Wire::bus.droppedLive);
+        }
+        assert(DpCtrl::finishDisconnectHardwareLocked());
+    }
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testP276Modes (captured EDID, budgets, exact timings)\n");
 }
 
 static void testTimingGuards() {
@@ -1596,6 +1756,7 @@ int main() {
     testLinkRetrain();
     testValidatedSwapSource();
     testSubmissionAndWork();
+    testP276Modes();
     testTimingGuards();
     testDpScanout();
     testEdidStreamAndHotplug();

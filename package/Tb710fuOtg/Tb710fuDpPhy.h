@@ -510,10 +510,10 @@ static bool configurePixelClock(uint32_t pixelKhz, uint32_t linkRateMbps,
     if (!gPhy.mapped || !gPhy.pllReady || !pixelKhz) return false;
     /* VCO_DIV output frequency in kHz:
      * RBR 1620 -> /2 = 810000 kHz, HBR/HBR2/HBR3 -> 1350000 kHz.
-     * pixelKhz is the interface clock, not necessarily the MSA pixel rate. */
+     * Keep wire kHz intact: halving an odd clock here truncates 500 Hz. */
     const uint32_t parentKhz = (linkRateMbps == 1620u) ? 810000u : 1350000u;
     uint64_t m = 1, n = 1;
-    rationalBestApprox(pixelKhz, parentKhz, 0xffffu, 0xffffu, &m, &n);
+    rationalBestApprox(pixelKhz, parentKhz * (singlePixel ? 1u : 2u), 0xffffu, 0xffffu, &m, &n);
     if (m > n) m = n;
     /* Match the single-pixel dock capture (HID=1, unity); widebus used bypass. */
     uint32_t cfg = (2u << 8) | (singlePixel ? 1u : 0u);
