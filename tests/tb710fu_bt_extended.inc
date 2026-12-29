@@ -248,20 +248,38 @@ static void extendedDiscovery() {
     dr[16]=0xfe; dr[17]=44;
     assert(receive(r,reports({dr}))==Frame({4,62,18,11,1,1,0,1,2,3,4,5,6,1,44,0,0,0,0,0,230}));
     assert(receive(r,real)==single);
-    // A full 258-byte event coalesced with link-ready events must not
-    // consume the head of the next H4 frame under short TTY writes.
+    const Frame remote={4,62,12,4,0,9,0,0x20,1,0,0,0,0,0,0};
+    // Until LE Read Local Supported Features completes, only PHY is
+    // immediate. Keep advertising reports intact while waiting for DLE.
+    assert(!r.hasLeFeatures);
+    Radio waiting=r;
+    Frame phyOnly=remote;
+    phyOnly.insert(phyOnly.end(),{4,62,6,12,0,9,0,1,1});
+    assert(receive(waiting,remote)==phyOnly);
+    const auto deadline=waiting.curTimeNs+2000000000ull;
+    assert(receive(waiting,real)==single && !waiting.tickPhyTimeouts(deadline-1));
+    Radio reported=waiting;
+    const Frame negotiated={4,62,11,7,9,0,251,0,72,8,251,0,72,8};
+    assert(receive(reported,negotiated)==negotiated && !reported.tickPhyTimeouts(deadline));
+    assert(waiting.tickPhyTimeouts(deadline));
+    assert(receive(waiting,{})==Frame({4,62,11,7,9,0,27,0,72,1,27,0,72,1}));
+    assert(!waiting.tickPhyTimeouts(deadline+1));
+
+    // With both feature pages known, both completions follow the full
+    // 258-byte event without consuming the next H4 frame on short writes.
+    const Frame local={4,14,12,1,3,32,0,0x20,0x11,0,0,0,0,0,0};
+    assert(receive(r,local)==local && r.hasLeFeatures);
     Frame many={4,0xff,255};many.resize(258,4);
     assert(receive(r,Frame(many.begin(),many.end()-1)).empty());
     Frame tail={many.back()};
-    const Frame remote={4,62,12,4,0,9,0,0x20,1,0,0,0,0,0,0};
     tail.insert(tail.end(),remote.begin(),remote.end());
     tail.insert(tail.end(),real.begin(),real.end());
-    r.hasLeFeatures=false;
     const Frame full=receive(r,tail);
     assert(full.size()==many.size()+remote.size()+23+single.size());
     assert(Frame(full.begin(),full.begin()+258)==many);
     assert(Frame(full.end()-single.size(),full.end())==single);
     assert(full[276]==7 && full[290]==12);
+    assert(!r.tickPhyTimeouts(deadline));
 
     // A successful advertising preamble that used the last controller
     // credit cannot send its data until an HCI credit update.
