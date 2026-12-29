@@ -1241,7 +1241,9 @@ void governorThread(void *, wait_result_t) {
             unsigned capIdx = l.count - 1;
             while (capIdx > 0 && l.khz[capIdx] > cap) --capIdx;
             __atomic_store_n(&gPerfCapLevel[d], capIdx, __ATOMIC_RELAXED);
-            while (want > 0 && l.khz[want] > cap) --want;
+            // buildLevels sorts by frequency. Reuse the cap index already
+            // published to the scheduler instead of walking the same rows.
+            if (want > capIdx) want = capIdx;
             if (want > cur[d]) {
                 cur[d] = want;
                 down[d] = 0;
