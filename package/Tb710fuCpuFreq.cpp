@@ -828,6 +828,13 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
     if (cpu_id >= kCpus || !oncore) return;
     __atomic_fetch_add(&gPerfCswCount[cpu_id].value, 1ull, __ATOMIC_RELAXED);
     if (__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
+    // Ineligible classes cannot raise a vote. Avoid touching governor cache
+    // lines (including the domain acquire) on those context switches.
+    const perfcontrol_class_t cls = oncore->perfctl_class;
+    const bool ui = cls == PERFCONTROL_CLASS_REALTIME || cls == PERFCONTROL_CLASS_UI ||
+                    cls == PERFCONTROL_CLASS_ABOVEUI;
+    if (!ui && cls != PERFCONTROL_CLASS_USER_INITIATED && cls != PERFCONTROL_CLASS_NONUI) return;
+
     const unsigned d = gCpuDomain[cpu_id];
     if (d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
 
@@ -836,10 +843,8 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
     const bool active = wiActive ||
                         __atomic_load_n(&gFramingCached, __ATOMIC_RELAXED) != 0u ||
                         __atomic_load_n(&gCurBusyPm[d], __ATOMIC_RELAXED) >= 250u;
-    const perfcontrol_class_t cls = oncore->perfctl_class;
     uint32_t want = 0;
-    if (cls == PERFCONTROL_CLASS_REALTIME || cls == PERFCONTROL_CLASS_UI ||
-        cls == PERFCONTROL_CLASS_ABOVEUI) {
+    if (ui) {
         if (wiActive) {
             want = __atomic_load_n(&gPerfWiLevel[d], __ATOMIC_RELAXED);
         } else if (active) {
@@ -849,11 +854,9 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
         }
     } else if (cls == PERFCONTROL_CLASS_USER_INITIATED) {
         want = __atomic_load_n(active ? &gPerfInLevel[d] : &gPerfIdleKnee[d], __ATOMIC_RELAXED);
-    } else if (cls == PERFCONTROL_CLASS_NONUI) {
+    } else { // PERFCONTROL_CLASS_NONUI
         if (!active) return;
         want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
-    } else {
-        return;
     }
 
     const uint32_t cap = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
