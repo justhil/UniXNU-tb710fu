@@ -30,6 +30,17 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["package", "package/Tb710fuOtg"],
         ["-std=c++17", "-O2", "-UNDEBUG", "-idirafter", "tests/stubs"],
     ),
+    *[
+        (
+            f"ath12k_{case}",
+            "c",
+            [f"drivers/Ath12kWifi/tests/{case}_test.c"],
+            ["drivers/Ath12kWifi/userspace"] if case == "region_pref" else
+            ["drivers/Ath12kWifi/include", "drivers/Ath12kWifi/src"],
+            ["-std=c11", "-Wall", "-Wextra", "-Werror", "-UNDEBUG"],
+        )
+        for case in ("region", "region_hint", "region_pref", "scan_policy")
+    ],
     (
         "tb710fu_camera_uvc",
         "c++",

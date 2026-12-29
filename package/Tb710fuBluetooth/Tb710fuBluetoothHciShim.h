@@ -49,8 +49,15 @@ struct Tb710fuBtVscShim {
         uint8_t curTxPhy;
         uint8_t curRxPhy;
         bool phyReqPending;
-        uint8_t readySeen;          // 1 = 0x3e/0x07 synthesized, 2 = 0x3e/0x0c synthesized
+        uint8_t readySeen;          // 1 = DLE, 2 = PHY; received or scheduled for delivery
         uint64_t phyReqDeadlineNs;
+        uint16_t curTxOctets;
+        uint16_t curTxTime;
+        uint16_t curRxOctets;
+        uint16_t curRxTime;
+
+        bool dataLenReqPending;
+        uint64_t dataLenReqDeadlineNs;
     } leConns[kMaxLeConns];
     uint64_t curTimeNs;
     uint16_t lastSetPhyHandle;
@@ -84,6 +91,7 @@ struct Tb710fuBtVscShim {
     uint32_t connRequests;      // Connection Request (0x04) events: the device paged us
     uint32_t leConnects;        // LE Connection Complete (0x3e/0x01) events, any status
     uint32_t lePhyLogs;         // bounded PHY/event-mask diagnostic lines per bridge session
+    uint32_t leDataLenLogs;     // bounded DLE diagnostic lines per bridge session
     uint8_t  peerAddr[6];       // peer of the last connection event, for the summary line
     uint8_t  peerAddrKind;      // 0 = BR/EDR, 1 = LE
 
@@ -111,6 +119,10 @@ struct Tb710fuBtVscShim {
                 leConns[i].inUse = true;
                 leConns[i].curTxPhy = 1u;
                 leConns[i].curRxPhy = 1u;
+                leConns[i].curTxOctets = 27u;
+                leConns[i].curTxTime = 328u;
+                leConns[i].curRxOctets = 27u;
+                leConns[i].curRxTime = 328u;
                 return &leConns[i];
             }
         }
@@ -157,6 +169,7 @@ struct Tb710fuBtVscShim {
         connRequests = 0;
         leConnects = 0;
         lePhyLogs = 0;
+        leDataLenLogs = 0;
         peerAddr[0] = peerAddr[1] = peerAddr[2] = 0;
         peerAddr[3] = peerAddr[4] = peerAddr[5] = 0;
         peerAddrKind = 0;
@@ -244,6 +257,20 @@ struct Tb710fuBtVscShim {
                 printf("TB710FU BT shim: 0x2001 LE_Set_Event_Mask=%02x%02x%02x%02x%02x%02x%02x%02x\n",
                        params[7], params[6], params[5], params[4],
                        params[3], params[2], params[1], params[0]);
+            }
+        } else if (opcode == 0x2022u && plen == 6u) {
+            const uint16_t handle = uint16_t(params[0]) | (uint16_t(params[1]) << 8);
+            const uint16_t txOctets = uint16_t(params[2]) | (uint16_t(params[3]) << 8);
+            const uint16_t txTime = uint16_t(params[4]) | (uint16_t(params[5]) << 8);
+            LeConnState *c = findLeConn(handle, true);
+            if (c) {
+                c->dataLenReqPending = true;
+                c->dataLenReqDeadlineNs = curTimeNs + kPhyUpdateTimeoutNs;
+            }
+            if (leDataLenLogs < 16u) {
+                ++leDataLenLogs;
+                printf("TB710FU BT shim: 0x2022 LE_Set_Data_Length handle=0x%04x tx_oct=%u tx_time=%u\n",
+                       handle, txOctets, txTime);
             }
         } else if (opcode == 0x2031u && plen == 3u) {
             if (lePhyLogs < 16u) {
@@ -401,7 +428,8 @@ struct Tb710fuBtVscShim {
                          * both in deferredRx so the caller flushes them strictly after the
                          * 0x3e/0x04 frame has been enqueued at an H4 frame boundary. */
                         if ((ev[7] & 0x20u) != 0u &&
-                            (!hasLeFeatures || (leFeatures[0] & 0x20u) != 0u) &&
+                            hasLeFeatures && (leFeatures[0] & 0x20u) != 0u &&
+                            !c->dataLenReqPending &&
                             (c->readySeen & 0x01u) == 0u) {
                             const uint8_t lenEv[14] = {
                                 0x04u, 0x3eu, 0x0bu, 0x07u, lo, hi,
@@ -412,6 +440,14 @@ struct Tb710fuBtVscShim {
                                 c->readySeen |= 0x01u;
                                 ++leReadySynth;
                             }
+                        }
+                        // Keep #72's fast completion when both feature pages are known.
+                        // Otherwise let the controller finish first. A full deferred queue
+                        // must not lose completion; never re-arm after a real or queued event.
+                        if ((ev[7] & 0x20u) && (!hasLeFeatures || (leFeatures[0] & 0x20u)) &&
+                            !(c->readySeen & 1u) && !c->dataLenReqPending) {
+                            c->dataLenReqPending = true;
+                            c->dataLenReqDeadlineNs = curTimeNs + kPhyUpdateTimeoutNs;
                         }
                         if ((ev[8] & 0x01u) != 0u &&
                             (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) &&
@@ -433,10 +469,26 @@ struct Tb710fuBtVscShim {
                            ev[4], handle, ev[7], ev[8], leReadySynth);
                 }
             } else if (sub == 0x07u && len >= 14u) {
-                /* LE Data Length Change: handle(2), max_tx_octets(2), max_tx_time(2), max_rx_octets(2), max_rx_time(2) */
+                /* LE Data Length Change: handle(2), maxTxOct(2), maxTxTime(2), maxRxOct(2), maxRxTime(2) */
                 const uint16_t handle = (uint16_t(ev[4]) | (uint16_t(ev[5]) << 8)) & 0x0fffu;
+                const uint16_t maxTxOct = uint16_t(ev[6]) | (uint16_t(ev[7]) << 8);
+                const uint16_t maxTxTime = uint16_t(ev[8]) | (uint16_t(ev[9]) << 8);
+                const uint16_t maxRxOct = uint16_t(ev[10]) | (uint16_t(ev[11]) << 8);
+                const uint16_t maxRxTime = uint16_t(ev[12]) | (uint16_t(ev[13]) << 8);
                 LeConnState *c = findLeConn(handle, true);
-                if (c) c->readySeen |= 0x01u;
+                if (c) {
+                    c->readySeen |= 0x01u;
+                    c->dataLenReqPending = false;
+                    if (maxTxOct != 0u) c->curTxOctets = maxTxOct;
+                    if (maxTxTime != 0u) c->curTxTime = maxTxTime;
+                    if (maxRxOct != 0u) c->curRxOctets = maxRxOct;
+                    if (maxRxTime != 0u) c->curRxTime = maxRxTime;
+                }
+                if (leDataLenLogs < 16u) {
+                    ++leDataLenLogs;
+                    printf("TB710FU BT: le data length change handle=0x%04x tx=%u/%u rx=%u/%u\n",
+                           handle, maxTxOct, maxTxTime, maxRxOct, maxRxTime);
+                }
             } else if (sub == 0x0cu && len >= 9u) {
                 /* LE PHY Update Complete: status, handle(2), tx_phy, rx_phy */
                 const uint16_t handle = (uint16_t(ev[5]) | (uint16_t(ev[6]) << 8)) & 0x0fffu;
@@ -481,6 +533,16 @@ struct Tb710fuBtVscShim {
             if (lePhyLogs < 16u) {
                 ++lePhyLogs;
                 printf("TB710FU BT: CS op=0x2032 status=0x%02x\n", ev[3]);
+            }
+        } else if (event == 0x0eu && len >= 9u && ev[4] == 0x22u && ev[5] == 0x20u) {
+            const uint16_t handle = uint16_t(ev[7]) | (uint16_t(ev[8]) << 8);
+            if (ev[6] != 0x00u) {
+                LeConnState *c = findLeConn(handle, false);
+                if (c) c->dataLenReqPending = false;
+            }
+            if (leDataLenLogs < 16u) {
+                ++leDataLenLogs;
+                printf("TB710FU BT: CC op=0x2022 status=0x%02x handle=0x%04x\n", ev[6], handle);
             }
         } else if (event == 0x0eu && len >= 7u && ev[4] == 0x31u && ev[5] == 0x20u) {
             if (lePhyLogs < 16u) {
@@ -610,21 +672,47 @@ struct Tb710fuBtVscShim {
         bool injected = false;
         for (size_t i = 0; i < kMaxLeConns; ++i) {
             LeConnState &c = leConns[i];
-            if (!c.inUse || !c.phyReqPending || nowNs < c.phyReqDeadlineNs) continue;
-            const uint8_t txPhy = c.curTxPhy ? c.curTxPhy : 1u;
-            const uint8_t rxPhy = c.curRxPhy ? c.curRxPhy : 1u;
-            const uint8_t ev[9] = {
-                0x04u, 0x3eu, 0x06u, 0x0cu, 0x00u,
-                uint8_t(c.handle & 0xffu), uint8_t((c.handle >> 8) & 0xffu),
-                txPhy, rxPhy
-            };
-            if (!enqueueRx(ev, sizeof(ev))) break;
-            c.phyReqPending = false;
-            injected = true;
-            if (lePhyLogs < 16u) {
-                ++lePhyLogs;
-                printf("TB710FU BT shim: synthesized LE_PHY_Update_Complete handle=0x%04x tx=%u rx=%u (2s watchdog)\n",
-                       c.handle, txPhy, rxPhy);
+            if (!c.inUse) continue;
+            if (c.phyReqPending && nowNs >= c.phyReqDeadlineNs) {
+                const uint8_t txPhy = c.curTxPhy ? c.curTxPhy : 1u;
+                const uint8_t rxPhy = c.curRxPhy ? c.curRxPhy : 1u;
+                const uint8_t ev[9] = {
+                    0x04u, 0x3eu, 0x06u, 0x0cu, 0x00u,
+                    uint8_t(c.handle & 0xffu), uint8_t((c.handle >> 8) & 0xffu),
+                    txPhy, rxPhy
+                };
+                if (!enqueueRx(ev, sizeof(ev))) break;
+                c.phyReqPending = false;
+                injected = true;
+                if (lePhyLogs < 16u) {
+                    ++lePhyLogs;
+                    printf("TB710FU BT shim: synthesized LE_PHY_Update_Complete handle=0x%04x tx=%u rx=%u (2s watchdog)\n",
+                           c.handle, txPhy, rxPhy);
+                }
+            }
+            if (c.dataLenReqPending && nowNs >= c.dataLenReqDeadlineNs) {
+                const uint16_t txOct = c.curTxOctets ? c.curTxOctets : 27u;
+                const uint16_t txTime = c.curTxTime ? c.curTxTime : 328u;
+                const uint16_t rxOct = c.curRxOctets ? c.curRxOctets : 27u;
+                const uint16_t rxTime = c.curRxTime ? c.curRxTime : 328u;
+                const uint8_t ev[14] = {
+                    0x04u, 0x3eu, 0x0bu, 0x07u,
+                    uint8_t(c.handle & 0xffu), uint8_t((c.handle >> 8) & 0xffu),
+                    uint8_t(txOct & 0xffu), uint8_t((txOct >> 8) & 0xffu),
+                    uint8_t(txTime & 0xffu), uint8_t((txTime >> 8) & 0xffu),
+                    uint8_t(rxOct & 0xffu), uint8_t((rxOct >> 8) & 0xffu),
+                    uint8_t(rxTime & 0xffu), uint8_t((rxTime >> 8) & 0xffu)
+                };
+                if (!enqueueRx(ev, sizeof(ev))) break;
+                c.dataLenReqPending = false;
+                c.readySeen |= 0x01u;
+                ++leReadySynth;
+                injected = true;
+                if (leDataLenLogs < 16u) {
+                    ++leDataLenLogs;
+                    printf("TB710FU BT shim: synthesized LE_Data_Length_Change handle=0x%04x tx=%u/%u rx=%u/%u (2s watchdog)\n",
+                           c.handle, txOct, txTime, rxOct, rxTime);
+                }
             }
         }
         return injected;

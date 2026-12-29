@@ -1989,8 +1989,29 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        return false;\n'
          '#endif\n'
          '    }\n'),
+        ('    int directSlot(OSObject *surface,IOMemoryDescriptor *memory) {\n'
+         '        ++directClock;\n'
+         '        int pick=-1;\n'
+         '        for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){directSlots[k].used=directClock;return int(k);}\n',
+         '    int directSlot(OSObject *surface,IOMemoryDescriptor *memory,bool allowUbwc=true) {\n'
+         '        ++directClock;\n'
+         '        int pick=-1;\n'
+         '        for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){\n'
+         '            directSlots[k].used=directClock;\n'
+         '            if(!allowUbwc)tb710fu_dpu_ubwc_note_slot(k,0);\n'
+         '            return int(k);\n'
+         '        }\n'),
         ('            if(int(k)==shownSlot || int(k)==pendingSlot)continue;\n',
          '            if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot)continue;\n'),
+        ('        if(slot.surface) {\n'
+         '            slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);\n'
+         '            native_legacy_direct[6]=native_legacy_direct[6]+1;\n'
+         '        }\n',
+         '        if(slot.surface) {\n'
+         '            tb710fu_dpu_ubwc_note_slot(unsigned(pick),0);\n'
+         '            slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);\n'
+         '            native_legacy_direct[6]=native_legacy_direct[6]+1;\n'
+         '        }\n'),
         ('        slot={surface,memory,iova,directClock,directPages[0]};\n'
          '        native_legacy_direct[1]=native_legacy_direct[1]+1;\n',
          '        const uint64_t firstPa=count?directPages[0]:0;\n'
@@ -1998,7 +2019,10 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        const uint64_t lastPa=count?directPages[count-1]:0;\n'
          '        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa};\n'
          '        tbSlotUncached[pick]=native_legacy_pages_uncached(directPages,count);\n'
-         '        tb710fu_dpu_ubwc_note_slot(pick,firstPa);\n'
+         '        // Scaled swaps use QSEED4 linear scanout (flip() forces useUbwc=false);\n'
+         '        // never register scaled slots for DPUQ/UBWC4 companion promotion, or\n'
+         '        // WindowServer renders into the UBWC companion while DPU scans stale linear.\n'
+         '        tb710fu_dpu_ubwc_note_slot(pick,allowUbwc?firstPa:0);\n'
          '        native_legacy_direct[1]=native_legacy_direct[1]+1;\n'),
         ('    bool gpuWrote(const OriginalLegacySwapRequest *request) {\n'
          '        traceGpuComplete=false;\n'
@@ -2262,7 +2286,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '           native_legacy_surface_width(surface)<srcEndW || native_legacy_surface_height(surface)<srcEndH ||\n'
          '           !nativeBgra(format,planes))return;\n'
          '        if(!tb710fu_gop_direct_layout(sourceStride,memory->getLength()))return;\n'
-         '        const int slot=directSlot(surface,memory);\n'
+         '        const int slot=directSlot(surface,memory,!isScaled);\n'
          '        uint32_t planeIova=0;\n'
          '        if(slot<0 || slot==shownSlot || slot==pendingSlot ||\n'
          '           !tb710fu_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova))return;\n'
@@ -2774,6 +2798,10 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        const bool directScanout=directOn && !half && !gpuBypass && !latchRequest && !rotFlags && !isSubDest &&\n'
          '            tb710fu_gop_direct_layout(sourceStride,memory->getLength()) &&\n'
          '            (!isScaled || tbVigSavedCount==4u);\n'),
+        ('            const int slot=directSlot(surface,memory);\n'
+         '            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}\n',
+         '            const int slot=directSlot(surface,memory,!isScaled);\n'
+         '            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}\n'),
         ('            if(slot>=0 && tb710fu_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova) &&\n'
          '               tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,height,memory->getLength(),&planeOffset,&planeBytes)) {\n'
          '                tbEnsureDirectCoherent(slot,planeOffset,planeBytes);\n'
