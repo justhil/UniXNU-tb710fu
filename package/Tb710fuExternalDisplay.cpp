@@ -8,7 +8,7 @@
  *
  * Hardware ownership (strictly disjoint from the 4-pipe internal panel):
  *   - DPU 10.0: CTL_4 + DMA4(/DMA5) + LM_4(/LM_5) + PP_4(/PP_5) + MERGE_3D_2 + INTF_0
- *   - DPU SMMU: slots 8..10 (zero-copy direct BGRA scanout), slot 11 (scratch / RGhA)
+ *   - DPU SMMU: 8..10 direct; 11 and 13 staged frames (12 belongs to DPU test bars).
  *   - VSync IRQ: MDSS SPI 83 bit 25 (INTF_0 VSYNC), dispatched by GopDisplaySupport
  *   - Runtime vtable adoption: native_tb710fu_ext_adopt() merges 28 owned legacy slots
  *     + 6 IOService slots with the live 26C5035r IOMobileFramebufferLegacy vtable.
@@ -88,7 +88,7 @@ namespace {
 
 constexpr unsigned kExtSmmuSlotBase       = 8u;    /* slots 8..10: zero-copy direct BGRA scanout */
 constexpr unsigned kExtDirectSlots        = 3u;
-constexpr unsigned kExtScratchSlot        = 11u;   /* slot 11: solid black / RGhA -> BGRA scratch */
+constexpr unsigned kExtScratchSlot[2]     = {11u, 13u};  // never alias DPU test bars (12)
 constexpr unsigned kExtMaxPages           = 8192u; /* 32 MiB per SMMU slot (>= 3840x2160x4) */
 constexpr unsigned kExtColorID            = 0x2000u;
 constexpr unsigned kIOAVElementID         = 16u;
@@ -236,30 +236,11 @@ static uint8_t *extHalfTable() {
     return table;
 }
 
-static bool convertRghaToBgra(void *dst, uint64_t dstLen, uint64_t dstStride,
-                              const void *src, uint64_t srcLen, uint64_t srcStride,
-                              uint32_t width, uint32_t height) {
-    const uint8_t *tbl = extHalfTable();
-    if (!tbl || !dst || !src || !width || !height) return false;
-    if (dstStride < static_cast<uint64_t>(width) * 4u || srcStride < static_cast<uint64_t>(width) * 8u) return false;
-    if (dstStride * (height - 1u) + static_cast<uint64_t>(width) * 4u > dstLen) return false;
-    if (srcStride * (height - 1u) + static_cast<uint64_t>(width) * 8u > srcLen) return false;
-    for (uint32_t y = 0; y < height; ++y) {
-        const auto *in = reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src) + srcStride * y);
-        auto *out = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(dst) + dstStride * y);
-        for (uint32_t x = 0; x < width; ++x) {
-            const uint64_t p = in[x];
-            const uint32_t r = static_cast<uint32_t>(p) & 0xffffu;
-            const uint32_t g = static_cast<uint32_t>(p >> 16) & 0xffffu;
-            const uint32_t b = static_cast<uint32_t>(p >> 32) & 0xffffu;
-            const uint32_t rv = (r & 0x8000u) ? 0u : tbl[r];
-            const uint32_t gv = (g & 0x8000u) ? 0u : tbl[g];
-            const uint32_t bv = (b & 0x8000u) ? 0u : tbl[b];
-            out[x] = 0xff000000u | (rv << 16) | (gv << 8) | bv;
-        }
-    }
-    return true;
-}
+struct ExtScratch {
+    IOBufferMemoryDescriptor *buf;
+    uint32_t iova;
+    uint64_t bytes;
+};
 
 /* 8=accepted, 9=returned, 20=latched, 21=submit failed, 22=latch timeout. */
 static volatile uint32_t gExtStats[23];
@@ -292,10 +273,8 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
     IOTimerEventSource *stopRetryTimer;
 
     OSObject *defaultSurface;
-    IOBufferMemoryDescriptor *scratchBuf;
-    uint32_t scratchIova;
+    ExtScratch scratch[2];
     uint32_t scratchStride;
-    uint64_t scratchBytes;
     uint64_t *pageList;
 
     ExtDirectSlot directSlots[kExtDirectSlots];
@@ -426,29 +405,34 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         OSSafeReleaseNULL(scaling);
     }
 
-    bool ensureScratchLocked(uint32_t width, uint32_t height) {
-        if (pendingDpuStop) return false;
-        if (!width || !height || !(native_ufs_dpu_state >> 31)) return false;
-        const uint32_t stride = (width * 4u + 63u) & ~63u;
-        const uint64_t bytes = (static_cast<uint64_t>(stride) * height + 4095ull) & ~4095ull;
+    static uint32_t outputStride(uint32_t width) { return (width * 4u + 63u) & ~63u; }
+
+    bool releaseScratchLocked(unsigned index) {
+        auto &b = scratch[index];
+        if (!b.buf) return true;
+        if (!native_ufs_dpu_map(kExtScratchSlot[index], nullptr, 0u)) return false;
+        b.buf->complete();
+        OSSafeReleaseNULL(b.buf);
+        b = {};
+        return true;
+    }
+
+    bool ensureScratchLocked(unsigned index, uint64_t bytes) {
+        if (pendingDpuStop || !bytes || !(native_ufs_dpu_state >> 31)) return false;
+        auto &b = scratch[index];
+        bytes = (bytes + 4095ull) & ~4095ull;
         if (bytes > static_cast<uint64_t>(kExtMaxPages) * 4096ull) return false;
-        if (scratchBuf && scratchIova && scratchBytes >= bytes) {
-            scratchStride = stride;
-            return true;
-        }
+        if (b.buf && b.iova && b.bytes >= bytes) return true;
         if (!pageList) {
             pageList = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * kExtMaxPages));
             if (!pageList) return false;
         }
-        if (scratchBuf) {
-            /* Never unmap scratch slot while DPU hardware may still fetch from it (PR #335). */
-            if (tb710fu_dp_dpu_is_active()) return false;
-            if (!native_ufs_dpu_map(kExtScratchSlot, nullptr, 0u)) return false;
-            scratchBuf->complete();
-            OSSafeReleaseNULL(scratchBuf);
-            scratchIova = 0u;
-            scratchBytes = 0ull;
-        }
+        // Slot 11 is also the safe address for solid fill. It is never
+        // resized while the old mode could be restored after a failed cut.
+        if (b.buf && tb710fu_dp_dpu_is_active() && (!index ||
+            presentation.shown == int(kExtDirectSlots + index) ||
+            presentation.pending == int(kExtDirectSlots + index))) return false;
+        if (!releaseScratchLocked(index)) return false;
         uint64_t allocBytes = bytes;
         if (allocBytes < (8ull << 20)) allocBytes = (8ull << 20);
         if (allocBytes > static_cast<uint64_t>(kExtMaxPages) * 4096ull) {
@@ -469,7 +453,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
             clean_dcache64(reinterpret_cast<addr64_t>(va), static_cast<unsigned>(allocBytes), 0);
         }
         unsigned count = 0u;
-        bool ok = true;
+        bool ok = va != nullptr;
         for (IOByteCount off = 0; off < allocBytes && ok; ) {
             IOByteCount segLen = 0;
             const addr64_t pa = buf->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
@@ -484,16 +468,35 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
             }
             off += segLen;
         }
-        const uint32_t iova = ok ? native_ufs_dpu_map(kExtScratchSlot, pageList, count) : 0u;
+        const uint32_t iova = ok ? native_ufs_dpu_map(kExtScratchSlot[index], pageList, count) : 0u;
         if (!iova) {
             buf->complete();
             buf->release();
             return false;
         }
-        scratchBuf = buf;
-        scratchIova = iova;
-        scratchStride = stride;
-        scratchBytes = allocBytes;
+        b = {buf, iova, allocBytes};
+        return true;
+    }
+
+    // Size the safe surface once, before scanout starts. Direct swaps keep
+    // their zero-copy path. A second CPU target is only needed for back-to-back
+    // conversions. Do not write a surface while the controller reads it.
+    bool reserveModesLocked() {
+        uint64_t peak = 0;
+        for (unsigned i = 0; i < modeCount; ++i) {
+            const uint64_t n = uint64_t(outputStride(modes[i].h_active)) * modes[i].v_active;
+            if (n > peak) peak = n;
+        }
+        scratchStride = outputStride(activeWidth);
+        return ensureScratchLocked(0, peak);
+    }
+
+    bool startCurrentLocked() {
+        if (!scratch[0].iova || !tb710fu_dp_dpu_start(&activeMode, scratch[0].iova, scratchStride, true))
+            return false;
+        presentation.reset();
+        presentation.shown = kExtDirectSlots;
+        tb710fu_ext_vblank_enable(true);
         return true;
     }
 
@@ -501,7 +504,11 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         presentation.reset();
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
             if (directSlots[k].surface) {
-                (void)native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0u);
+                if (!native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0u)) {
+                    // Keep the descriptor pinned until unmap can be retried.
+                    printf("TB710FU ExtDisplay: retained mapped direct slot %u\n", k);
+                    continue;
+                }
                 if (directSlots[k].memory) {
                     directSlots[k].memory->complete();
                     OSSafeReleaseNULL(directSlots[k].memory);
@@ -916,9 +923,8 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         return false;
     }
 
-    bool fillScratchSolidLocked(uint32_t argb) {
-        if (!ensureScratchLocked(activeWidth, activeHeight) || !scratchBuf) return false;
-        auto *dst = static_cast<uint8_t *>(scratchBuf->getBytesNoCopy());
+    bool fillScratchSolidLocked(const ExtScratch &b, uint32_t argb) {
+        auto *dst = static_cast<uint8_t *>(b.buf->getBytesNoCopy());
         if (!dst) return false;
         for (uint32_t y = 0u; y < activeHeight; ++y) {
             auto *row = reinterpret_cast<uint32_t *>(dst + static_cast<uint64_t>(y) * scratchStride);
@@ -1033,15 +1039,18 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         memcpy(&surface, requestBytes + kRequestSurfaces, sizeof(surface));
         const auto source = swap.sourceFor(surface);
         if (source == ValidatedSwaps::Source::Invalid) return false;
+        const unsigned target = presentation.shown == int(kExtDirectSlots) ? 1u : 0u;
+        auto &b = scratch[target];
+        const uint64_t outputBytes = uint64_t(scratchStride) * activeHeight;
+        auto submitCopy = [&](unsigned path, bool black) {
+            sampleBufferVaOnce(b.buf->getBytesNoCopy(), b.bytes, scratchStride, activeWidth, activeHeight);
+            return submitFrameLocked(int(kExtDirectSlots + target), b.iova, scratchStride,
+                                     activeWidth, activeHeight, black, path);
+        };
         if (source == ValidatedSwaps::Source::Fill) {
-            const uint32_t fillArgb = swap.fillArgb;
-            if (!fillScratchSolidLocked(fillArgb)) return false;
-            if (scratchBuf) {
-                sampleBufferVaOnce(scratchBuf->getBytesNoCopy(), scratchBytes,
-                                   scratchStride, activeWidth, activeHeight);
-            }
-            return submitFrameLocked(-1, scratchIova, scratchStride, activeWidth, activeHeight,
-                                     fillArgb == 0xff000000u, 16u);
+            if (!ensureScratchLocked(target, outputBytes) || !fillScratchSolidLocked(b, swap.fillArgb))
+                return false;
+            return submitCopy(16u, swap.fillArgb == 0xff000000u);
         }
 
         if (!surface->metaCast("IOSurface")) return false;
@@ -1054,32 +1063,10 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         const uint64_t rowBytes = static_cast<uint64_t>(sw) * (fmt == kFormatRGhA ? 8u : 4u);
         const uint64_t bytes = static_cast<uint64_t>(sh - 1u) * sStride + rowBytes;
         if (sStride < rowBytes || memory->getLength() < bytes) return false;
-
-        if (fmt == kFormatRGhA) {
-            if (!ensureScratchLocked(activeWidth, activeHeight) || !scratchBuf) return false;
-            IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapDefaultCache);
-            if (!view) return false;
-            const uint32_t copyW = (sw < activeWidth) ? sw : activeWidth;
-            const uint32_t copyH = (sh < activeHeight) ? sh : activeHeight;
-            void *dst = scratchBuf->getBytesNoCopy();
-            const void *src = reinterpret_cast<const void *>(view->getVirtualAddress());
-            bool converted = false;
-            if (dst && src && view->getLength() >= bytes) {
-                flush_dcache64(static_cast<addr64_t>(view->getVirtualAddress()), static_cast<unsigned>(bytes), 0);
-                converted = convertRghaToBgra(dst, scratchBytes, scratchStride, src, view->getLength(),
-                                              sStride, copyW, copyH);
-                if (converted) {
-                    sampleBufferVaOnce(dst, scratchBytes, scratchStride, copyW, copyH);
-                    clean_dcache64(reinterpret_cast<addr64_t>(dst),
-                                   static_cast<unsigned>(static_cast<uint64_t>(scratchStride) * copyH), 0);
-                }
-            }
-            view->release();
-            return converted && submitFrameLocked(-1, scratchIova, scratchStride, copyW, copyH, false, 17u);
-        }
-
-        /* Fast zero-copy path: map WindowServer IOSurface directly into DPU SMMU slots 8..10 */
-        const int slotIdx = (sw == activeWidth && sh == activeHeight)
+        const bool half = fmt == kFormatRGhA;
+        if (!half && fmt != kFormatBGRA && fmt != kFormatBGRAWide) return false;
+        // Never submit a scaled IOSurface as a smaller plane in the 4K route.
+        const int slotIdx = (!half && sw == activeWidth && sh == activeHeight)
             ? mapDirectSurfaceLocked(surface, memory) : -1;
         if (slotIdx >= 0) {
             ExtDirectSlot &slot = directSlots[slotIdx];
@@ -1090,28 +1077,21 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
             return submitFrameLocked(slotIdx, slot.iova, sStride, sw, sh, false, 18u);
         }
 
-        /* Fallback CPU copy into slot 11 scratch */
-        if (!ensureScratchLocked(activeWidth, activeHeight) || !scratchBuf) return false;
+        const uint8_t *table = half ? extHalfTable() : nullptr;
+        if ((half && !table) || !ensureScratchLocked(target, outputBytes)) return false;
         IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapDefaultCache);
         if (!view) return false;
-        const uint32_t copyW = (sw < activeWidth) ? sw : activeWidth;
-        const uint32_t copyH = (sh < activeHeight) ? sh : activeHeight;
-        auto *dst = static_cast<uint8_t *>(scratchBuf->getBytesNoCopy());
-        const auto *src = reinterpret_cast<const uint8_t *>(view->getVirtualAddress());
-        const bool canCopy = dst && src && view->getLength() >= bytes;
-        if (canCopy) {
-            flush_dcache64(static_cast<addr64_t>(view->getVirtualAddress()), static_cast<unsigned>(bytes), 0);
-            for (uint32_t y = 0; y < copyH; ++y) {
-                memcpy(dst + static_cast<uint64_t>(y) * scratchStride,
-                       src + static_cast<uint64_t>(y) * sStride,
-                       static_cast<size_t>(copyW) * 4u);
-            }
-            sampleBufferVaOnce(dst, scratchBytes, scratchStride, copyW, copyH);
-            clean_dcache64(reinterpret_cast<addr64_t>(dst),
-                           static_cast<unsigned>(static_cast<uint64_t>(scratchStride) * copyH), 0);
+        void *dst = b.buf->getBytesNoCopy();
+        const auto src = view->getVirtualAddress();
+        bool ok = false;
+        if (src && view->getLength() >= bytes) {
+            flush_dcache64(static_cast<addr64_t>(src), static_cast<unsigned>(bytes), 0);
+            ok = tb710fuDpFitImage(dst, {activeWidth, activeHeight, scratchStride, b.bytes},
+                                  reinterpret_cast<const void *>(src), {sw, sh, sStride, view->getLength()}, table);
+            if (ok) clean_dcache64(reinterpret_cast<addr64_t>(dst), static_cast<unsigned>(outputBytes), 0);
         }
         view->release();
-        return canCopy && submitFrameLocked(-1, scratchIova, scratchStride, copyW, copyH, false, 19u);
+        return ok && submitCopy(half ? 17u : 19u, false);
     }
 
     void kickOnceLocked() {
@@ -1172,17 +1152,16 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         }
         extCrashMark("ext:hp_in");
         tb710fu_gop_note_ext_hotplug();
-        if (!publishEdidPropertiesLocked() || !ensureScratchLocked(activeWidth, activeHeight)) {
+        if (!publishEdidPropertiesLocked() || !reserveModesLocked()) {
             failOutputLocked(-128);
             return;
         }
-        if (!tb710fu_dp_dpu_start(&activeMode, scratchIova, scratchStride, true)) {
+        if (!startCurrentLocked()) {
             printf("TB710FU ExtDisplay: DPU start failed %ux%u@%uHz\n",
                    activeWidth, activeHeight, vsyncHz);
             failOutputLocked(-129);
             return;
         }
-        tb710fu_ext_vblank_enable(true);
         connected = true;
         powered = true;
         reannounceTries = 0u;
@@ -1366,10 +1345,8 @@ public:
         // Never release backing still visible to DMA, even on service teardown.
         if (!tb710fu_dp_dpu_is_active() || tb710fu_dp_dpu_stop()) {
             releaseAllDirectSlotsLocked();
-            if (scratchBuf) {
-                (void)native_ufs_dpu_map(kExtScratchSlot, nullptr, 0u);
-                scratchBuf->complete();
-                OSSafeReleaseNULL(scratchBuf);
+            for (unsigned i = 0; i < 2u; ++i) {
+                if (!releaseScratchLocked(i)) printf("TB710FU ExtDisplay: retained mapped scratch %u\n", i);
             }
         } else {
             printf("TB710FU ExtDisplay: DPU still fetching, retaining DMA backing\n");
@@ -1395,8 +1372,10 @@ public:
         ensureServiceRegistered(options);
     }
 
-    void updateOutputPowerLocked(bool wantOn) {
-        if (stopping || powered == wantOn) return;
+    void updateOutputPowerLocked(bool wantOn, bool verifyWake = false) {
+        if (stopping) return;
+        const bool unchanged = powered == wantOn;
+        if (unchanged && (!wantOn || !verifyWake)) return;
         powered = wantOn;
         if (!connected || outputFailed) return;
         if (!wantOn) {
@@ -1407,10 +1386,17 @@ public:
             else (void)tb710fu_dp_set_sink_power(false);
             drainSwapQueueLocked();
         } else {
-            (void)tb710fu_dp_set_sink_power(true);
-            if (!tb710fu_dp_dpu_start(&activeMode, scratchIova, scratchStride, true)) {
-                failOutputLocked(-129);
-                return;
+            if (unchanged && tb710fu_dp_dpu_confirm(&activeMode)) {
+                tb710fu_ext_vblank_enable(true);
+            } else {
+                (void)tb710fu_dp_set_sink_power(true);
+                if (!startCurrentLocked()) {
+                    failOutputLocked(-129);
+                    return;
+                }
+                releaseAllDirectSlotsLocked();
+                presentation.shown = kExtDirectSlots;
+                drainSwapQueueLocked();
             }
             armFallbackVsyncLocked();
             if (pendingSwapRequest()) kickOnceLocked();
@@ -1421,7 +1407,7 @@ public:
         const IOReturn rc = native_legacy_parent_set_power_state(this, ordinal, device);
         if (IOWorkLoop *loop = getWorkLoop()) {
             loop->runAction([](OSObject *owner, void *on, void *, void *, void *) -> IOReturn {
-                static_cast<Tb710fuExternalDisplay *>(owner)->updateOutputPowerLocked(on != nullptr);
+                static_cast<Tb710fuExternalDisplay *>(owner)->updateOutputPowerLocked(on != nullptr, true);
                 return kIOReturnSuccess;
             }, this, reinterpret_cast<void *>(ordinal));
         }
@@ -1461,27 +1447,34 @@ public:
         while (idx < modeCount && tb710fuDpTimingID(modes[idx]) != timingID) ++idx;
         if (idx >= modeCount) return kIOReturnBadArgument;
         const Tb710fuDpTiming &m = modes[idx];
-        if (activeTimingID == timingID && activeColorID == colorID && tb710fu_dp_dpu_is_active()) {
+        const bool same = activeTimingID == timingID && activeColorID == colorID;
+        if (same && tb710fu_dp_dpu_confirm(&m)) {
+            tb710fu_ext_vblank_enable(true);
             return kIOReturnSuccess;
         }
         printf("TB710FU ExtDisplay: setDigitalOutMode tid=0x%x -> %ux%u@%uHz\n",
                timingID, m.h_active, m.v_active, m.refresh_hz);
         extCrashMark("ext:set_mode");
-        const bool stopped = tryStopDpuAndReleaseSlotsLocked();
-        drainSwapQueueLocked();
-        if (!stopped) {
-            failOutputLocked(-125);
-            return kIOReturnNotReady;
-        }
-        if (!ensureScratchLocked(m.h_active, m.v_active)) {
-            failOutputLocked(-128);
+        const uint32_t stride = outputStride(m.h_active);
+        if (!scratch[0].iova || uint64_t(stride) * m.v_active > scratch[0].bytes)
             return kIOReturnNoMemory;
-        }
-        if (!tb710fu_dp_dpu_start(&m, scratchIova, scratchStride, true)) {
+        // The IOMFB gate serializes this transaction. Do NOT drop old slots,
+        // tell WS it can reuse surfaces, or publish dimensions before commit.
+        if (!tb710fu_dp_dpu_start(&m, scratch[0].iova, stride, true)) {
+            if (tb710fu_dp_dpu_confirm(&activeMode)) {
+                tb710fu_ext_vblank_enable(true);
+                armFallbackVsyncLocked();
+                if (swapInFlight) checkLatchOnGate(mach_absolute_time());
+                return same ? kIOReturnSuccess : kIOReturnError;
+            }
             failOutputLocked(-129);
             return kIOReturnError;
         }
         tb710fu_ext_vblank_enable(true);
+        releaseAllDirectSlotsLocked();
+        presentation.shown = kExtDirectSlots;
+        drainSwapQueueLocked();
+        scratchStride = stride;
         activeModeIdx = idx;
         activeMode = m;
         activeColorID = colorID;

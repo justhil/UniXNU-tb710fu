@@ -54,6 +54,8 @@ bool     tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
 bool     tb710fu_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
                              bool solid_black);
 bool     tb710fu_dp_dpu_stop(void);
+/* Confirm a complete live frame on the expected wire timing, not just an active flag. */
+bool     tb710fu_dp_dpu_confirm(const Tb710fuDpTiming *mode);
 bool     tb710fu_dp_dpu_is_active(void);
 bool     tb710fu_dp_dpu_flush_pending(void);
 uint32_t tb710fu_dp_dpu_frame_count(void);
@@ -145,6 +147,87 @@ struct Tb710fuDpValidatedSwaps {
         for (auto &entry : entries) entry = {};
     }
 };
+
+// SSPP_DMA has no scaler. For a scaled WindowServer desktop the memory
+// geometry can differ from the selected wire mode. As in the native GOP
+// scaled blit, use integer pixel coordinates and never crop to min(src,dst).
+// Fit non-matching aspects centrally; a 1920x1080 desktop on UHD is exact 2x.
+struct Tb710fuDpImage {
+    uint32_t width, height, stride;
+    uint64_t length;
+
+    bool fits(uint32_t bpp) const {
+        const uint64_t row = uint64_t(width) * bpp;
+        return width && height && width <= 3840u && height <= 2160u &&
+               stride >= row && stride <= 0xffffu && uint64_t(height - 1u) * stride + row <= length;
+    }
+};
+
+static inline bool tb710fuDpFitImage(void *dst, Tb710fuDpImage out, const void *src,
+                                     Tb710fuDpImage in, const uint8_t *halfTable) {
+    const uint32_t bpp = halfTable ? 8u : 4u;
+    if (!src || !dst || !out.fits(4u) || !in.fits(bpp) ||
+        (reinterpret_cast<uintptr_t>(dst) & 3u) || (out.stride & 3u)) return false;
+    uint32_t w = out.width, h = out.height;
+    if (in.width * h > in.height * w) h = in.height * w / in.width;
+    else w = in.width * h / in.height;
+    if (!w || !h) return false;
+    const uint32_t left = (out.width - w) / 2u, top = (out.height - h) / 2u;
+    // Exact centre mapping floor((2*x+1)*src/(2*dst)), without a per-pixel
+    // divide. A truncated fixed-point step selects the previous column at ties.
+    const uint32_t denom = 2u * w;
+    const uint32_t first = in.width / denom, advance = in.width / w;
+    const uint32_t residual = 2u * (in.width % w);
+    uint32_t lastY = ~0u;
+    for (uint32_t y = 0; y < out.height; ++y) {
+        auto *row = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(dst) + y * out.stride);
+        if (y < top || y - top >= h) {
+            for (uint32_t x = 0; x < out.width; ++x) row[x] = 0xff000000u;
+            continue;
+        }
+        const uint32_t sy = ((2u * (y - top) + 1u) * in.height) / (2u * h);
+        if (sy == lastY) {
+            __builtin_memcpy(row, reinterpret_cast<uint8_t *>(row) - out.stride, out.width * 4u);
+            continue;
+        }
+        lastY = sy;
+        const auto *line = static_cast<const uint8_t *>(src) + sy * in.stride;
+        for (uint32_t x = 0; x < left; ++x) row[x] = 0xff000000u;
+        for (uint32_t x = left + w; x < out.width; ++x) row[x] = 0xff000000u;
+        if (!halfTable && w == in.width) {
+            __builtin_memcpy(row + left, line, w * 4u);
+            continue;
+        }
+        if (!halfTable && w == 2u * in.width) {
+            for (uint32_t x = 0; x < in.width; ++x) {
+                uint32_t pixel;
+                __builtin_memcpy(&pixel, line + 4u * x, sizeof(pixel));
+                row[left + 2u * x] = row[left + 2u * x + 1u] = pixel;
+            }
+            continue;
+        }
+        uint32_t sx = first, rem = in.width % denom;
+        for (uint32_t x = 0; x < w; ++x) {
+            const auto *p = line + sx * bpp;
+            uint32_t pixel;
+            if (!halfTable) {
+                __builtin_memcpy(&pixel, p, sizeof(pixel));
+            } else {
+                uint16_t rgb[3];
+                __builtin_memcpy(rgb, p, sizeof(rgb));
+                auto channel = [halfTable](uint16_t v) -> uint32_t {
+                    return (v & 0x8000u) ? 0u : halfTable[v];
+                };
+                pixel = 0xff000000u | (channel(rgb[0]) << 16) | (channel(rgb[1]) << 8) | channel(rgb[2]);
+            }
+            row[left + x] = pixel;
+            sx += advance;
+            rem += residual;
+            if (rem >= denom) { rem -= denom; ++sx; }
+        }
+    }
+    return true;
+}
 
 /* One outstanding flip on the IOMFB workloop. A returned swap is not evidence
  * that CTL_4 has latched it. Pin both slots until latch or a confirmed stop. */

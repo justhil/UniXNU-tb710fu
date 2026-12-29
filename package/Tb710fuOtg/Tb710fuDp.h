@@ -124,6 +124,8 @@ struct State {
     int forceMode; /* 0=auto, 1/2=wide 1080/720p60, 3=1440p60, 4=off, 11/12=dock 1080/720p60 */
     int faultHold; /* Keep a failed output offline until a new cable or explicit retry. */
     uint32_t streamAttempt;
+    uint32_t rollbacks;
+    int rollbackReason;
     bool firstFrame;
     bool sinkSyncValid;
 
@@ -911,7 +913,7 @@ static bool sendVideoLocked(const Tb710fuDpTiming &m, bool tpg) {
         const uint32_t initial = DpScanout::frameCount();
         for (unsigned elapsed = 0; elapsed < budgetUs; elapsed += 500u) {
             IODelay(500);
-            if (DpScanout::frameCount() != initial && !DpScanout::flushPending()) {
+            if (DpScanout::frameCount() != initial && DpScanout::routeSettled()) {
                 gDp.firstFrame = true;
                 break;
             }
@@ -1688,7 +1690,9 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
                  "cc=(p0=%x/%x m=%u n=%x d=%x cb=%x l=%x/%x div=%x lcb=%x icb=%x acb=%x) "
                  "pipe=(dma=%u req=%u inherited=%x/%x fmt=%x stride=%u fetch=%x ext=%x/%x mux=%x) "
                  "misr=(frame=%u valid=%x lm4=%08x intf0=%08x) "
-                 "pattern=(want=%u applied=%u addr=%08x color=%08x qos=%x safe=%x creq=%08x%08x)",
+                 "pattern=(want=%u applied=%u addr=%08x color=%08x qos=%x safe=%x creq=%08x%08x) "
+                 "split=(merge=%x route5=%x addr5=%08x x5=%u size=%x/%x lm5=%08x "
+                 "fault=%x repairs=%u rollbacks=%u cause=%d)",
                  gDp.forceMode,
                  gDp.activeMode.h_active, gDp.activeMode.h_blank, gDp.activeMode.h_front_porch, gDp.activeMode.h_sync_width,
                  gDp.activeMode.v_active, gDp.activeMode.v_blank, gDp.activeMode.v_front_porch, gDp.activeMode.v_sync_width,
@@ -1709,7 +1713,10 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
                  c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11],
                  px.pipe, px.request, px.beforeExcl, px.beforeMulti, px.format, px.stride,
                  px.fetch, px.ext2, px.ext4, px.mux, px.frame, px.valid, px.lm, px.intf,
-                 px.requested, px.applied, px.addr, px.color, px.qos, px.safe, px.creqHi, px.creqLo);
+                 px.requested, px.applied, px.addr, px.color, px.qos, px.safe, px.creqHi, px.creqLo,
+                 px.merge, px.rightRoute, px.rightAddr, px.rightX, px.leftSize, px.rightSize, px.rightLm,
+                 DpScanout::gScanout.lastRouteFault, DpScanout::gScanout.repairs,
+                 gDp.rollbacks, gDp.rollbackReason);
     } else {
         snprintf(buf, sizeof(buf),
                  "idle stage=%d mapped=%d aux=%d lclk=%d pclk=%d "
@@ -1977,51 +1984,87 @@ void tb710fu_dp_stream_fault(int error) {
     IOLockUnlock(gDp.lock);
 }
 
-bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
-                          uint32_t stride, bool solid_black) {
-    if (!mode || !DpCtrl::gDp.lock) return false;
-    DpCtrl::dpCrashMark("dp:dpu_start");
-    IOLockLock(DpCtrl::gDp.lock);
-    if (DpCtrl::gDp.stage < 4 || !DpCtrl::gDp.mapped || DpCtrl::gDp.bistWanted ||
-        !DpCtrl::outputWantedLocked() || !DpCtrl::matchesSelection(*mode) ||
-        !DpCtrl::modeFitsBudget(*mode, DpCtrl::gDp.trainedLanes, DpCtrl::gDp.trainedRateMbps)) {
-        IOLockUnlock(DpCtrl::gDp.lock);
-        return false;
-    }
-
-    const bool cut = DpScanout::isActive() || DpCtrl::gDp.dpuRestarting;
+// Caller holds gDp.lock and owns every mapping until the transaction returns.
+// A failed drain is never permission to touch LINK clocks or to reuse a slot.
+static bool startScanLocked(const Tb710fuDpTiming &mode, uint32_t addr, uint32_t stride,
+                            bool solid, bool restart) {
+    using namespace DpCtrl;
     if (DpScanout::isActive() && !DpScanout::stop()) {
-        DpCtrl::gDp.stage = -6;
-        DpCtrl::gDp.lastErr = -125;
-        IOLockUnlock(DpCtrl::gDp.lock);
+        gDp.stage = -6;
+        gDp.lastErr = -125;
         return false;
     }
-
-    /* Cut streams and rate changes share the same clock-safe teardown. */
-    DpCtrl::gDp.stage = 4;
-    if (cut || !DpCtrl::linkStillLockedLocked()) {
-        DpCtrl::powerDownSourceLocked(true);
-        if (!DpCtrl::trainLink(DpCtrl::gDp.trainedRateMbps, DpCtrl::gDp.trainedLanes,
-                               DpCtrl::gDp.effectiveRev, DpCtrl::gDp.enhancedFraming,
-                               DpCtrl::gDp.tps3Capable)) {
-            DpCtrl::gDp.stage = -4;
-            IOLockUnlock(DpCtrl::gDp.lock);
+    gDp.stage = 4;
+    if (restart || !linkStillLockedLocked()) {
+        powerDownSourceLocked(true);
+        if (!trainLink(gDp.trainedRateMbps, gDp.trainedLanes, gDp.effectiveRev,
+                       gDp.enhancedFraming, gDp.tps3Capable)) {
+            gDp.stage = -4;
             return false;
         }
     }
+    if (!programStreamLocked(mode, false, false)) return false;
+    if (!DpScanout::start(mode, addr, stride, solid, singlePixelDock(mode)))
+        return failStreamLocked(-127);
+    return sendVideoLocked(mode, false);
+}
 
-    /* Program DP pixel0_clk + MSA + TU + P0 (defer SEND_VIDEO until INTF_0 starts streaming) */
-    if (!DpCtrl::programStreamLocked(*mode, false, false)) {
-        IOLockUnlock(DpCtrl::gDp.lock);
+bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
+                          uint32_t stride, bool solid_black) {
+    using namespace DpCtrl;
+    if (!mode || !gDp.lock || !iova || stride < mode->h_active * 4u || stride > 0xffffu ||
+        uint64_t(stride) * mode->v_active > kMaxFrameBytes) return false;
+    dpCrashMark("dp:dpu_start");
+    IOLockLock(gDp.lock);
+    const auto &s = DpScanout::gScanout;
+    if (gDp.stage < 4 || !gDp.mapped || gDp.bistWanted || gDp.retrainReq ||
+        !outputWantedLocked() || !matchesSelection(*mode) ||
+        !modeFitsBudget(*mode, gDp.trainedLanes, gDp.trainedRateMbps)) {
+        IOLockUnlock(gDp.lock);
         return false;
     }
-    if (!DpScanout::start(*mode, iova, stride, solid_black, DpCtrl::singlePixelDock(*mode))) {
-        DpCtrl::failStreamLocked(-127);
-        IOLockUnlock(DpCtrl::gDp.lock);
-        return false;
+    const bool active = DpScanout::isActive();
+    const bool restore = active && gDp.stage == 5 && gDp.activeModeValid &&
+                         !DpScanout::isStopping() && !s.appliedPattern && s.curIova;
+    const auto previous = gDp.activeMode;
+    const uint32_t oldAddr = s.curIova, oldStride = s.curStride, oldSafe = s.safeIova;
+    const bool oldSolid = s.solid;
+    const bool ok = startScanLocked(*mode, iova, stride, solid_black, active || gDp.dpuRestarting);
+    if (!ok && restore && gDp.stage != -6 && !DpScanout::isActive() &&
+        outputWantedLocked() && !gDp.retrainReq && !gDp.bistWanted) {
+        // Exactly one attempt, without recursively entering the transaction.
+        gDp.rollbackReason = gDp.lastErr;
+        if (startScanLocked(previous, oldAddr, oldStride, oldSolid, true)) {
+            DpScanout::gScanout.safeIova = oldSafe;
+            ++gDp.rollbacks;
+        }
     }
-    const bool ok = DpCtrl::sendVideoLocked(*mode, false);
-    IOLockUnlock(DpCtrl::gDp.lock);
+    IOLockUnlock(gDp.lock);
+    return ok; // A restored old mode is NOT success for the requested mode.
+}
+
+// Power and mode callbacks run on the IOMFB gate, never in the vblank ISR.
+// Wait for one *new* complete frame, allowing one bounded route repair.
+bool tb710fu_dp_dpu_confirm(const Tb710fuDpTiming *mode) {
+    using namespace DpCtrl;
+    if (!mode || !mode->refresh_hz || !gDp.lock) return false;
+    IOLockLock(gDp.lock);
+    bool ok = false;
+    if (gDp.stage == 5 && gDp.mapped && gDp.activeModeValid && sameTiming(*mode, gDp.activeMode) &&
+        !gDp.bistActive && !gDp.retrainReq && outputWantedLocked() && DpScanout::isActive() &&
+        !DpScanout::isStopping() && DpPhy::gPhy.linkClkOn && DpPhy::gPhy.pixelClkOn) {
+        const uint32_t initial = DpScanout::frameCount();
+        const uint32_t budget = 2000u / mode->refresh_hz + 6u;
+        for (unsigned ms = 0; ms < budget; ++ms) {
+            const bool ready = DpScanout::routeSettled();
+            if (ready && initial != DpScanout::frameCount()) {
+                ok = (rd(kLink + kRegMainlinkReady) & 1u) != 0;
+                break;
+            }
+            IOSleep(1);
+        }
+    }
+    IOLockUnlock(gDp.lock);
     return ok;
 }
 
@@ -2030,7 +2073,8 @@ bool tb710fu_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_
     using namespace DpCtrl;
     if (!gDp.lock) return false;
     IOLockLock(gDp.lock);
-    const bool ok = gDp.stage == 5 && !gDp.bistActive && outputWantedLocked() &&
+    const bool ok = gDp.stage == 5 && !gDp.bistActive && !gDp.retrainReq &&
+                    DpPhy::gPhy.pixelClkOn && outputWantedLocked() &&
                     DpScanout::flip(iova, stride, width, height, solid_black);
     IOLockUnlock(gDp.lock);
     return ok;
@@ -2058,7 +2102,13 @@ bool tb710fu_dp_dpu_is_active(void) {
 }
 
 bool tb710fu_dp_dpu_flush_pending(void) {
-    return DpScanout::flushPending();
+    using namespace DpCtrl;
+    if (!gDp.lock) return true;
+    IOLockLock(gDp.lock);
+    const bool ready = gDp.stage == 5 && !gDp.bistActive && outputWantedLocked() &&
+                       !gDp.retrainReq && DpPhy::gPhy.pixelClkOn && DpScanout::routeSettled();
+    IOLockUnlock(gDp.lock);
+    return !ready;
 }
 
 uint32_t tb710fu_dp_dpu_frame_count(void) {

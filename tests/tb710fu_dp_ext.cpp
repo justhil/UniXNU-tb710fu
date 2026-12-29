@@ -108,6 +108,8 @@ struct Stimulus {
     bool loseConfig, freezePattern, failFirstPattern, stuckLinkClock, droppedLive, clockedReset;
     unsigned clockedPulses, badPattern, idleUs, lastState, patterns;
     unsigned frameUs, delayUs, videoUs, pulses, resets, lastCtrl, fifo, reads205;
+    // Model latched topology separately from the software-visible shadow registers.
+    unsigned holdMask, latchedMerge, latchedRight, dropEventPulse;
 } bus;
 static void onWrite() {
     if (!bus.enabled) return;
@@ -175,7 +177,7 @@ static void delay(unsigned us) {
     if (mmio32(dp + 0x1004) != 0x80u) { bus.videoUs = 0; return; }
     if (!bus.videoUs) ++bus.pulses;
     bus.videoUs += us;
-    if (!bus.noEvent && bus.videoUs >= 400u) mmio32(dp + 0x24) |= 1u;
+    if (!bus.noEvent && bus.pulses != bus.dropEventPulse && bus.videoUs >= 400u) mmio32(dp + 0x24) |= 1u;
     if (!bus.noReady && bus.videoUs >= 3400u) mmio32(dp + 0x1040) |= 1u;
 }
 } // namespace Wire
@@ -281,14 +283,20 @@ void IODelay(unsigned int us) {
         const uint64_t ctl4 = 0x0ae01000ULL + 0x19000u;
         if (!Wire::bus.stalledFlush && mmio32(ctl4 + 0x018u) != 0u &&
             (mmio32(0x0ae01000ULL + 0x34000u + 0x000u) & 1u)) {
-            mmio32(ctl4 + 0x018u) = 0u;
+            auto &pending = mmio32(ctl4 + 0x018u);
+            const auto done = pending & ~Wire::bus.holdMask;
+            if ((done & (1u << 23)) && (mmio32(ctl4 + 0x100) & 4u))
+                Wire::bus.latchedMerge = mmio32(0x0ae01000ULL + 0x50004);
+            if ((done & ((1u << 20) | (1u << 14))) == ((1u << 20) | (1u << 14)))
+                Wire::bus.latchedRight = mmio32(0x0ae01000ULL + 0x49000);
+            pending &= Wire::bus.holdMask;
         }
         if (mmio32(ctl4 + 0x030u) & 1u) {
             mmio32(ctl4 + 0x030u) = 0u;
         }
     }
 }
-void IOSleep(unsigned int) {}
+void IOSleep(unsigned int ms) { IODelay(ms * 1000u); }
 void *IOMalloc(size_t n) { return std::calloc(1, n); }
 void IOFree(void *p, size_t) { std::free(p); }
 void *IOMallocData(size_t n) { return std::calloc(1, n); }
@@ -1139,7 +1147,9 @@ static void testDockFetch() {
     assert(flip());
     assert(mmio32(dma4 + 0x14) == 0x22000000 && !(mmio32(dma4 + 0x30) & (1u << 22)));
     assert(mmio32(ctl + 0xfc) == 16 && !mmio32(ctl + 0x80) && mmio32(ctl + 0xc8) == 2);
-    assert(mmio32(ctl + 0x18) == ((1u<<24) | (1u<<13) | (1u<<10) | (1u<<17)));
+    // First non-blank handoff retires BOTH SSPPs and latches the full path.
+    assert(mmio32(ctl + 0x18) == ((1u<<24) | (1u<<13) | (1u<<10) | (1u<<17) |
+                                  (1u<<23) | (1u<<30) | (1u<<31)));
     mmio32(ctl + 0x18) = 1u << 24; // old pipe pending; pin old and new IOVAs
     assert(tb710fu_dp_dpu_flush_pending());
     IODelay(1000);
@@ -1202,7 +1212,10 @@ static void testDockFetch() {
     assert(tb710fu_dp_dpu_stop() && !s.requestedPipe && DpCtrl::finishDisconnectHardwareLocked());
     initStreamTest();
     Wire::bus.train = true;
-    assert(start() && !s.dock && s.pipe.id == 4 && !mmio32(lm) && !mmio32(intf));
+    assert(start() && !s.dock && s.pipe.id == 4);
+    // Non-dock scanout needs both signature engines too, but not the right LM.
+    assert(mmio32(lm) == 0x80000101u && mmio32(intf) == 0x81000101u);
+    assert(!mmio32(DpScanout::kDpuBase + DpScanout::kRightMisr));
     assert(selectPipe(2) == 16 && DpCtrl::finishDisconnectHardwareLocked());
     IOLockFree(d.lock); d.lock = nullptr;
     printf("[PASS] testDockFetch (DMA2/4, guarded flip without retrain, LM/INTF signatures)\n");
@@ -1233,6 +1246,11 @@ static void testDockTiming() {
                 int cmd = (hd ? 2 : 1) + (single ? 10 : 0);
                 sysctl_req req{&cmd};
                 assert(!DpCtrl::dpModeSysctl(nullptr, nullptr, 0, &req));
+            // A stale start cannot race the queued worker. Consume its flags as
+            // dpWorker does before collecting timings for the rebuilt link.
+            assert(d.workPending && d.retrainReq);
+            assert(!tb710fu_dp_dpu_start(&m, 0x26000000u, m.h_active * 4u, true));
+            d.workPending = d.retrainReq = false;
                 DpCtrl::collectModesForLink(2, 5400);
                 assert(d.modeCount == 1 && DpCtrl::sameTiming(m, d.activeMode));
                 // Start with the opposite bus selected. No stale WIDEN/FLUSH bits.
@@ -1747,7 +1765,136 @@ static void testSubmissionAndWork() {
     printf("[PASS] testSubmissionAndWork (reject, flush, latch, wrap, TPG, replug, retry, off)\n");
 }
 
+static void testFittedDesktop() {
+    // A scaled 1080p desktop must fill *both* halves of a 4K HDMI timing.
+    const Tb710fuDpImage src = {1920, 1080, 7680, 1920ull * 1080 * 4};
+    const Tb710fuDpImage dst = {3840, 2160, 15360, 3840ull * 2160 * 4};
+    std::vector<uint32_t> in(src.length / 4), out(dst.length / 4);
+    for (uint32_t i = 0; i < in.size(); ++i) in[i] = i | 0xff000000u;
+    assert(tb710fuDpFitImage(out.data(), dst, in.data(), src, nullptr));
+    for (uint32_t y = 0; y < dst.height; ++y)
+        for (uint32_t x = 0; x < dst.width; ++x)
+            assert(out[y * dst.width + x] == in[(y / 2) * src.width + x / 2]);
+    // Compare both axes against exact pixel-centre selection; guard row padding.
+    for (const unsigned w : {2u, 3u, 4u, 5u, 8u, 13u, 16u}) {
+        for (const unsigned n : {1u, 3u, 4u, 5u, 7u, 15u}) {
+            std::vector<uint32_t> grid((n + 1) * n, 0xdeadc0deu);
+            const Tb710fuDpImage square = {w, w, w * 4, w * w * 4};
+            const Tb710fuDpImage fitted = {n, n, (n + 1) * 4, grid.size() * 4};
+            assert(tb710fuDpFitImage(grid.data(), fitted, in.data(), square, nullptr));
+            for (uint32_t y = 0; y < n; ++y) {
+                const auto sy = (2 * y + 1) * w / (2 * n);
+                for (uint32_t x = 0; x < n; ++x) {
+                    const auto sx = (2 * x + 1) * w / (2 * n);
+                    assert(grid[y * (n + 1) + x] == in[sy * w + sx]);
+                }
+                assert(grid[y * (n + 1) + n] == 0xdeadc0deu);
+            }
+        }
+    }
+    uint8_t table[32768] = {};
+    table[1] = 0xff; table[2] = 0x88;
+    const uint16_t rgba[] = {1, 0x8000, 2, 1, 2, 1, 0, 1};
+    const Tb710fuDpImage fp = {2, 1, 16, sizeof(rgba)};
+    const Tb710fuDpImage box = {4, 4, 16, 64};
+    assert(tb710fuDpFitImage(out.data(), box, rgba, fp, table));
+    for (unsigned x = 0; x < 4; ++x) {
+        assert(out[x] == 0xff000000u && out[x + 12] == 0xff000000u);
+        assert(out[x + 4] == out[x + 8]);
+        assert(out[x + 4] == (x < 2 ? 0xffff0088u : 0xff88ff00u));
+    }
+    auto shortFrame = fp;
+    --shortFrame.length;
+    assert(!tb710fuDpFitImage(out.data(), box, rgba, shortFrame, table));
+    assert(!tb710fuDpFitImage(out.data(), {4, 4, 12, 64}, rgba, fp, table));
+    assert(!tb710fuDpFitImage(out.data(), {4, 4, 16, 63}, rgba, fp, table));
+    assert(!tb710fuDpFitImage(out.data(), box, nullptr, fp, table));
+    printf("[PASS] testFittedDesktop (1080p -> 4K, odd ratios, FP16, margins, padding and bounds)\n");
+}
+
+static void testRouteTransitions() {
+    using namespace Wire;
+    constexpr uint64_t base = 0x0ae01000ull, ctl = base + 0x19000, merge = base + 0x50000;
+    constexpr uint64_t right = base + 0x2e000, lm5 = base + 0x49000;
+    auto start = [](const Tb710fuDpTiming &m) {
+        bus.frameUs = (tb710fuDpCadence(m).periodNs + 999u) / 1000u;
+        return tb710fu_dp_dpu_start(&m, 0x26000000u, m.h_active * 4u, true);
+    };
+    const auto uhd = DpCtrl::makeCeaMode(95), hd = DpCtrl::makeCeaMode(16);
+    const Tb710fuDpTiming qhd = {241700u,2560,160,48,32,1440,41,3,5,60,0,1,1,0};
+    for (const auto &next : {hd, qhd, DpCtrl::makeCeaMode(63)}) {
+        initStreamTest();
+        bus.train = DpCtrl::gDp.isBranchConverter = true;
+        assert(start(uhd) && bus.latchedMerge == 3 && bus.latchedRight == 0x80000000u);
+        assert(tb710fu_dp_dpu_stop());
+        assert(start(next));
+        assert(!bus.latchedMerge && !bus.latchedRight);
+        assert(!mmio32(ctl + 0xcc) && !mmio32(ctl + 0xe4) && !mmio32(merge + 4));
+        assert(mmio32(base + 0x48004) == ((uint32_t(next.v_active) << 16) | next.h_active));
+        assert(start(uhd) && bus.latchedMerge == 3 && bus.latchedRight == 0x80000000u);
+        assert(mmio32(right + 8) == 1920u && mmio32(ctl + 0xcc) == 0x20);
+        assert(mmio32(lm5 + 4) == 0x08700780u);
+        assert(!tb710fu_dp_dpu_flip(0x20000000, 7680, 1920, 1080, false));
+        assert(tb710fu_dp_dpu_stop());
+    }
+    for (uint32_t mask : {1u << 23, 1u << 30, 1u << 31, 1u << 20, 1u << 14}) {
+        initStreamTest();
+        bus.holdMask = mask;
+        assert(!start(uhd) && !bus.pulses && !DpCtrl::gDp.firstFrame);
+        bus.holdMask = 0;
+        assert(tb710fu_dp_dpu_stop());
+    }
+    // A right-side fault must not retire either IOSurface. Replay at most
+    // once and require a new hardware frame, without retraining the link.
+    initStreamTest();
+    bus.train = true;
+    assert(start(uhd));
+    auto &d = DpCtrl::gDp;
+    assert(!tb710fu_dp_dpu_confirm(&hd));
+    const auto seq = d.trainingAttempts;
+    mmio32(ctl + 0xcc) = 0;
+    assert(tb710fu_dp_dpu_confirm(&uhd) && mmio32(ctl + 0xcc) == 0x20);
+    assert(d.trainingAttempts == seq);
+    bus.frameUs = 0;
+    assert(!tb710fu_dp_dpu_confirm(&uhd));
+    bus.frameUs = 33333;
+    assert(tb710fu_dp_dpu_flip(0x20000000, 15360, 3840, 2160, false));
+    IODelay(35000);
+    mmio32(ctl + 0xcc) = 0;
+    assert(tb710fu_dp_dpu_flush_pending());
+    assert(mmio32(ctl + 0xcc) == 0x20 && tb710fu_dp_dpu_flush_pending());
+    IODelay(35000);
+    assert(!tb710fu_dp_dpu_flush_pending() && d.trainingAttempts == seq);
+    mmio32(right + 8) = 0;
+    assert(tb710fu_dp_dpu_flush_pending());
+    IODelay(35000);
+    mmio32(right + 8) = 0;
+    assert(tb710fu_dp_dpu_flush_pending() && !mmio32(ctl + 0x18));
+    assert(tb710fu_dp_dpu_stop());
+    initStreamTest();
+    bus.train = true;
+    assert(start(hd));
+    assert(tb710fu_dp_dpu_flip(0x20000000, 7680, 1920, 1080, false));
+    IODelay(20000);
+    bus.dropEventPulse = bus.pulses + 1u;
+    assert(!start(uhd));
+    assert(d.stage == 5 && d.activeMode.h_active == 1920 && DpScanout::isActive());
+    assert(DpScanout::gScanout.curIova == 0x20000000 && !DpScanout::gScanout.solid);
+    assert(!bus.latchedMerge && !bus.latchedRight && bus.pulses == bus.dropEventPulse + 1u);
+    assert(d.rollbacks == 1u && d.rollbackReason < 0 && tb710fu_dp_dpu_confirm(&hd));
+    assert(!tb710fu_dp_dpu_confirm(&uhd));
+    bus.noEvent = true;
+    const unsigned attempts = d.streamAttempt;
+    assert(!start(uhd) && d.streamAttempt == attempts + 2u && !DpScanout::isActive());
+    assert(!tb710fu_dp_dpu_confirm(&hd) && d.rollbacks == 1u);
+    assert(tb710fu_dp_dpu_stop());
+    IOLockFree(DpCtrl::gDp.lock); DpCtrl::gDp.lock = nullptr;
+    printf("[PASS] testRouteTransitions (live 4K -> HD/QHD -> 4K, full commit, partial inputs)\n");
+}
+
 int main() {
+    testFittedDesktop();
+    testRouteTransitions();
     testDpPhy();
     testDockTiming();
     testDockFetch();

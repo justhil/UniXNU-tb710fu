@@ -263,6 +263,8 @@ struct State {
     uint32_t curIova;
     uint32_t safeIova;
     uint32_t curStride;
+    bool solid, firstContent, repairing;
+    uint32_t repairFrame, repairs, lastRouteFault;
     uint32_t srcFmt;
     uint32_t unpackPat;
     uint32_t opModeBase;
@@ -318,11 +320,9 @@ static void readHwDiag(uint32_t out[6]) {
 
 static bool flushPending() {
     if (!gScanout.mapped || !isActive()) return false;
-    // The IOMFB latch reader runs outside the DP lock. Include both sides
-    // of a dock handoff until hardware has retired the whole transaction.
-    const uint32_t mask = kCtlFlushDma2 | kCtlFlushDma4 | kCtlFlushLm4 | kCtlFlushCtl |
-                          (gScanout.dual ? (kCtlFlushDma5 | kCtlFlushLm5) : 0u);
-    return (rd(kCtl4 + kCtlFlush) & mask) != 0u;
+    // CTL4 belongs exclusively to this output. A completed SSPP transfer
+    // alone says nothing about the mixer pair, merger or INTF transaction.
+    return rd(kCtl4 + kCtlFlush) != 0u;
 }
 
 static uint32_t checkOwnership(bool dual, const Pipe &pipe) {
@@ -338,6 +338,7 @@ static uint32_t checkOwnership(bool dual, const Pipe &pipe) {
         if (c == 4u && (wb || (intfAct & ~0x01u))) busy |= 1u;
         if (c != 4u) {
             if (intfAct & 0x01u) busy |= 1u;
+            if (rd(base + kCtlMerge3dAct) & kMerge3d2Bit) busy |= 8u;
             if (rd(base + kCtlFetchPipeAct) & wantFetch) busy |= 4u;
             if (rd(base + kCtlLayer4) & ~kCtlBorderOut) busy |= 2u;
             if (rd(base + kCtlLayer4Ext2) || rd(base + kCtlLayer4Ext4)) busy |= 2u;
@@ -351,7 +352,7 @@ static uint32_t checkOwnership(bool dual, const Pipe &pipe) {
             }
             if (dual) {
                 if (rd(base + kCtlLayer5) & ~kCtlBorderOut) busy |= 2u;
-                if (rd(base + kCtlLayer5Ext4) & 0xf0u) busy |= 2u;
+                if (rd(base + kCtlLayer5Ext2) || rd(base + kCtlLayer5Ext4)) busy |= 2u;
             }
         }
     }
@@ -433,16 +434,19 @@ static void programPipe(uint32_t sspp, uint32_t srcX, uint32_t sliceW, uint32_t 
 // Linux dpu_hw_{lm,intf,util}: free-running single-frame signatures, input
 // 0 at LM and input 1 at the encoder. STATUS, not a nonzero CRC, marks data.
 constexpr uint32_t kLmMisr = kLm4 + 0x310u;
+constexpr uint32_t kRightMisr = kLm5 + 0x310u;
 constexpr uint32_t kIntfMisr = kIntf0 + 0x180u;
 constexpr uint32_t kMisrClear = 1u << 10;
 constexpr uint32_t kMisrEnable = 1u << 8;
 constexpr uint32_t kMisrStatus = 1u << 9;
 
-static void armSignatures() {
+static void armSignatures(bool dual) {
     constexpr uint32_t freeRun = (1u << 31) | kMisrEnable | 1u;
     wr(kLmMisr, kMisrClear);
+    if (dual) wr(kRightMisr, kMisrClear);
     wr(kIntfMisr, kMisrClear);
     wr(kLmMisr, freeRun);
+    if (dual) wr(kRightMisr, freeRun);
     wr(kIntfMisr, freeRun | (1u << 24));
 }
 
@@ -450,12 +454,13 @@ struct PixelDiag {
     uint32_t pipe, request, beforeExcl, beforeMulti, format, stride;
     uint32_t fetch, ext2, ext4, mux, frame, valid, lm, intf;
     uint32_t requested, applied, addr, color, qos, safe, creqLo, creqHi;
+    uint32_t rightLm, merge, rightRoute, rightAddr, rightX, leftSize, rightSize;
 };
 
 // Caller holds gDp.lock and checks pixel0_clk; never touch a detached block.
 static PixelDiag pixelDiag() {
     PixelDiag p = {};
-    if (!gScanout.mapped || !isActive() || isStopping() || !gScanout.dock) return p;
+    if (!gScanout.mapped || !isActive() || isStopping()) return p;
     p.pipe = gScanout.pipe.id;
     p.request = gScanout.requestedPipe;
     p.beforeExcl = gScanout.prevExcl;
@@ -475,8 +480,20 @@ static PixelDiag pixelDiag() {
     p.safe = rd(base + kSsppSafeLut);
     p.creqLo = rd(base + kSsppCreqLut0);
     p.creqHi = rd(base + kSsppCreqLut1);
+    p.merge = rd(kMerge3d2 + kMerge3dMode);
+    p.rightRoute = rd(kCtl4 + kCtlLayer5Ext4);
+    p.leftSize = rd(kLm4 + kLmOutSize);
     p.frame = frameCount();
     const uint32_t ready = kMisrEnable | kMisrStatus;
+    if (gScanout.dual) {
+        p.rightAddr = rd(kSsppDma5 + kSsppSrc0Addr);
+        p.rightX = rd(kSsppDma5 + kSsppSrcXy);
+        p.rightSize = rd(kLm5 + kLmOutSize);
+        if ((rd(kRightMisr) & ready) == ready) {
+            p.rightLm = rd(kRightMisr + 4u);
+            p.valid |= 4u;
+        }
+    }
     if ((rd(kLmMisr) & ready) == ready) {
         p.lm = rd(kLmMisr + 4u);
         p.valid |= 1u;
@@ -522,10 +539,19 @@ static bool stop() {
         gScanout.ctlResetPending = false;
         gScanout.stopTimeoutLogged = 0u;
 
-        if (gScanout.dock) {
-            wr(kLmMisr, 0u);
-            wr(kIntfMisr, 0u);
+        wr(kLmMisr, 0u);
+        if (gScanout.dual) {
+            wr(kRightMisr, 0u);
+            wr(kLm5 + kLmOpMode, 0u);
         }
+        wr(kIntfMisr, 0u);
+        // The old split must latch OFF while INTF0 can still generate a
+        // boundary. CTL_SW_RESET alone does not retire MERGE_3D shadow state.
+        wr(kMerge3d2 + kMerge3dMode, 0u);
+        wr(kCtl4 + kCtlMerge3dAct, 0u);
+        wr(kCtl4 + kCtlMerge3dFlush, kMerge3d2Bit);
+        wr(kCtl4 + kCtlIntfFlush, 1u);
+        wr(kCtl4 + kCtlPeriphFlush, 1u);
         wr(kCtl4 + kCtlLayer4, 0u);
         wr(kCtl4 + kCtlLayer5, 0u);
         wr(kCtl4 + kCtlLayer4Ext, 0u);
@@ -544,6 +570,7 @@ static bool stop() {
             const uint32_t retiring = gScanout.dock ?
                 rd(kCtl4 + kCtlFlush) & (kCtlFlushDma2 | kCtlFlushDma4) : 0u;
             const uint32_t detachFlush = retiring | gScanout.pipe.flush | kCtlFlushLm4 | kCtlFlushCtl |
+                                         kCtlFlushMerge3d | kCtlFlushIntf | kCtlFlushPeriph |
                                          (gScanout.dual ? (kCtlFlushDma5 | kCtlFlushLm5) : 0u);
             wr(kCtl4 + kCtlFlush, detachFlush);
         } else {
@@ -606,17 +633,9 @@ static bool stop() {
         return false;
     }
 
-    wr(kMerge3d2 + kMerge3dMode, 0u);
-    wr(kLm5 + kLmOpMode, 0u);
     wr(kCtl4 + kCtlMerge3dAct, 0u);
     wr(kCtl4 + kCtlIntfActive, 0u);
     wr(kCtl4 + kCtlIntfMaster, 0u);
-    wr(kCtl4 + kCtlMerge3dFlush, gScanout.dual ? kMerge3d2Bit : 0u);
-    wr(kCtl4 + kCtlIntfFlush, 1u);
-    wr(kCtl4 + kCtlPeriphFlush, 1u);
-    wr(kCtl4 + kCtlFlush, kCtlFlushCtl | kCtlFlushIntf | kCtlFlushPeriph |
-                          (gScanout.dual ? kCtlFlushMerge3d : 0u));
-    wr(kCtl4 + kCtlStart, 1u);
     wr(gScanout.pipe.base + kSsppFp16Csc, 0u);
     if (gScanout.pipe.id == 4u) wr(kSsppDma4 + kSsppUcscCtrl, 0u);
     if (gScanout.dual) {
@@ -635,6 +654,7 @@ static bool stop() {
     gScanout.requestedPattern = gScanout.appliedPattern = 0u;
     gScanout.patternSettling = false;
     gScanout.dual = false;
+    gScanout.repairing = false;
     gScanout.dock = false;
     gScanout.requestedPipe = 0u;
     gScanout.curIova = 0u;
@@ -666,6 +686,108 @@ static IntfTiming intfTiming(const Tb710fuDpTiming &m, bool singlePixel) {
     const uint32_t vStart = m.v_blank - m.v_front_porch;
     return {total, sync, ((start + active - 1u) << 16) | start,
             vStart * total + start, (vStart + m.v_active) * total - front - 1u};
+}
+
+// One topology commit for start, the first real desktop and bounded replay.
+// Always flush the merger, even when switching to bypass (ShengDp.cpp).
+static void commitRoute(const Pipe &pipe, bool dual, uint32_t w, uint32_t h, uint32_t retiring) {
+    const uint32_t sliceW = dual ? w / 2u : w;
+    // Opaque stage 0, local mixer coordinates.
+    wr(kLm4 + kLmOpMode, 0u);
+    wr(kLm4 + kLmOutSize, (h << 16) | sliceW);
+    wr(kLm4 + kLmBorderColor0, 0u);
+    wr(kLm4 + kLmBorderColor1, 0u);
+    wr(kLm4 + kLmBlend0ConstAlp, 0x00ff0000u);
+    wr(kLm4 + kLmBlend0Op, 0x00000400u);
+    if (dual) {
+        wr(kLm5 + kLmOpMode, 1u << 31); /* right half of split LM pair */
+        wr(kLm5 + kLmOutSize, (h << 16) | (w - sliceW));
+        wr(kLm5 + kLmBorderColor0, 0u);
+        wr(kLm5 + kLmBorderColor1, 0u);
+        wr(kLm5 + kLmBlend0ConstAlp, 0x00ff0000u);
+        wr(kLm5 + kLmBlend0Op, 0x00000400u);
+    }
+
+    wr(kPp4 + kPpDitherEn, 0u);
+    if (dual) wr(kPp5 + kPpDitherEn, 0u);
+    wr(kMerge3d2 + kMerge3dMode, dual ? 3u : 0u);
+    wr(kIntf0 + kIntfMux, 0x000f0004u);
+    wr(kCtl4 + kCtlTop, kCtlTopActive);
+    wr(kCtl4 + kCtlDscAct, 0u);
+    wr(kCtl4 + kCtlWbAct, 0u);
+    wr(kCtl4 + kCtlCwbAct, 0u);
+    wr(kCtl4 + kCtlMerge3dAct, dual ? kMerge3d2Bit : 0u);
+    wr(kCtl4 + kCtlIntfActive, 1u);
+    wr(kCtl4 + kCtlIntfMaster, 1u);
+    routeLeft(pipe, dual);
+
+    wr(kCtl4 + kCtlLayer4, kCtlBorderOut);
+    wr(kCtl4 + kCtlLayer4Ext, 0u);
+    wr(kCtl4 + kCtlLayer4Ext3, 0u);
+    wr(kCtl4 + kCtlLayer5, dual ? kCtlBorderOut : 0u);
+    wr(kCtl4 + kCtlLayer5Ext, 0u);
+    wr(kCtl4 + kCtlLayer5Ext2, 0u);
+    wr(kCtl4 + kCtlLayer5Ext3, 0u);
+    wr(kCtl4 + kCtlLayer5Ext4, dual ? (2u << 4) : 0u); /* DMA5 @ STAGE_0 */
+
+    wr(kCtl4 + kCtlMerge3dFlush, kMerge3d2Bit);
+    wr(kCtl4 + kCtlIntfFlush, 1u);
+    wr(kCtl4 + kCtlPeriphFlush, 1u);
+    const uint32_t pair = dual ? (kCtlFlushDma5 | kCtlFlushLm5) : 0u;
+    wr(kCtl4 + kCtlFlush, pipe.flush | retiring | pair | kCtlFlushLm4 | kCtlFlushCtl |
+                          kCtlFlushMerge3d | kCtlFlushPeriph | kCtlFlushIntf);
+    wr(kCtl4 + kCtlStart, 1u);
+}
+
+// Read only fields programmed by this controller. MISR=0 is a valid image.
+static uint32_t routeFaults() {
+    const auto &s = gScanout;
+    if (!s.mapped || !isActive() || isStopping()) return 0x80u;
+    const uint32_t split = s.dual ? s.outW / 2u : s.outW;
+    const uint32_t size = (s.outH << 16) | split;
+    uint32_t faults = 0;
+    if (!(rd(kIntf0 + kIntfTimingEn) & 1u) || !(rd(kCtl4 + kCtlIntfActive) & 1u) ||
+        (rd(kIntf0 + kIntfMux) & 15u) != kPp4MuxIdx) faults |= 1u;
+    if (rd(kCtl4 + kCtlFetchPipeAct) != (s.pipe.fetch | (s.dual ? kFetchBitDma5 : 0u)) ||
+        rd(kCtl4 + kCtlLayer4Ext2) != (s.pipe.id == 2u ? 2u : 0u) ||
+        rd(kCtl4 + kCtlLayer4Ext4) != (s.pipe.id == 4u ? 2u : 0u) ||
+        rd(kLm4 + kLmOutSize) != size) faults |= 2u;
+    if (rd(kCtl4 + kCtlLayer5Ext4) != (s.dual ? 0x20u : 0u) ||
+        (s.dual && (rd(kLm5 + kLmOutSize) != size || !(rd(kLm5 + kLmOpMode) & (1u << 31)))))
+        faults |= 4u;
+    if ((rd(kCtl4 + kCtlMerge3dAct) & kMerge3d2Bit) != (s.dual ? kMerge3d2Bit : 0u) ||
+        (rd(kMerge3d2 + kMerge3dMode) & 7u) != (s.dual ? 3u : 0u)) faults |= 8u;
+    auto wrongSource = [&](uint32_t base, uint32_t x) {
+        return rd(base + kSsppSrc0Addr) != s.curIova || rd(base + kSsppSrcXy) != x ||
+               rd(base + kSsppOutSize) != size || (rd(base + kSsppSrcYstride0) & 0xffffu) != s.curStride;
+    };
+    if (wrongSource(s.pipe.base, 0u)) faults |= 16u;
+    if (s.dual && wrongSource(kSsppDma5, split)) faults |= 32u;
+    return faults;
+}
+
+// Under gDp.lock. Retain both old and new buffers until a later complete
+// frame has validated the replay. Never spin, retrain, or steal another CTL.
+static bool routeSettled() {
+    auto &s = gScanout;
+    if (!isActive() || isStopping() || flushPending() ||
+        (s.repairing && frameCount() == s.repairFrame)) return false;
+    const uint32_t fault = routeFaults();
+    if (!fault) {
+        s.repairing = false;
+        return true;
+    }
+    s.lastRouteFault = fault;
+    if (s.repairing || checkOwnership(s.dual, s.pipe)) return false;
+    const uint32_t slice = s.dual ? s.outW / 2u : s.outW;
+    programPipe(s.pipe.base, 0u, slice, s.outW, s.outH, s.curIova, s.curStride, s.solid, s.appliedPattern);
+    if (s.dual) programPipe(kSsppDma5, slice, slice, s.outW, s.outH, s.curIova, s.curStride, s.solid);
+    commitRoute(s.pipe, s.dual, s.outW, s.outH, 0u);
+    if (!(rd(kIntf0 + kIntfTimingEn) & 1u)) wr(kIntf0 + kIntfTimingEn, 1u);
+    s.repairFrame = frameCount();
+    s.repairing = true;
+    ++s.repairs;
+    return false;
 }
 
 static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool solidBlack,
@@ -732,28 +854,7 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
         programPipe(kSsppDma5, sliceW, w - sliceW, w, h, effIova, effStride, useBlack);
     }
 
-    /* 2. Program LM_4 (and LM_5 if dual) with opaque Stage-0 blend */
-    wr(kLm4 + kLmOpMode, 0u);
-    wr(kLm4 + kLmOutSize, (h << 16) | sliceW);
-    wr(kLm4 + kLmBorderColor0, 0u);
-    wr(kLm4 + kLmBorderColor1, 0u);
-    wr(kLm4 + kLmBlend0ConstAlp, 0x00ff0000u);
-    wr(kLm4 + kLmBlend0Op, 0x00000400u);
-    if (dual) {
-        wr(kLm5 + kLmOpMode, 1u << 31); /* right half of split LM pair */
-        wr(kLm5 + kLmOutSize, (h << 16) | (w - sliceW));
-        wr(kLm5 + kLmBorderColor0, 0u);
-        wr(kLm5 + kLmBorderColor1, 0u);
-        wr(kLm5 + kLmBlend0ConstAlp, 0x00ff0000u);
-        wr(kLm5 + kLmBlend0Op, 0x00000400u);
-    }
-
-    /* 3. Program PP_4(/5) & MERGE_3D_2 */
-    wr(kPp4 + kPpDitherEn, 0u);
-    if (dual) wr(kPp5 + kPpDitherEn, 0u);
-    wr(kMerge3d2 + kMerge3dMode, dual ? 3u : 0u);
-
-    /* 4. Program INTF_0 from the same line timing as P0. */
+    // Program INTF_0 from the same line timing as P0.
     const auto t = intfTiming(m, singlePixel);
     const uint32_t vTotal = (uint32_t)m.v_active + m.v_blank;
     // DP ACTIVE_V spans complete lines from the first active pixel. Only
@@ -783,36 +884,13 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     wr(kIntf0 + kIntfDispDataHctl, t.hctl);
     wr(kIntf0 + kIntfActDataHctl, 0u);
 
-    /* 5. Program CTL_4 active path & flush (exact SM8650 DPU 10.0 register set) */
-    wr(kCtl4 + kCtlTop, kCtlTopActive);
-    wr(kCtl4 + kCtlDscAct, 0u);
-    wr(kCtl4 + kCtlWbAct, 0u);
-    wr(kCtl4 + kCtlCwbAct, 0u);
-    wr(kCtl4 + kCtlMerge3dAct, dual ? kMerge3d2Bit : 0u);
-    wr(kCtl4 + kCtlIntfActive, 1u);
-    wr(kCtl4 + kCtlIntfMaster, 1u);
-    routeLeft(pipe, dual);
-
-    wr(kCtl4 + kCtlLayer4, kCtlBorderOut);
-    wr(kCtl4 + kCtlLayer4Ext, 0u);
-    wr(kCtl4 + kCtlLayer4Ext3, 0u);
-    wr(kCtl4 + kCtlLayer5, dual ? kCtlBorderOut : 0u);
-    wr(kCtl4 + kCtlLayer5Ext, 0u);
-    wr(kCtl4 + kCtlLayer5Ext2, 0u);
-    wr(kCtl4 + kCtlLayer5Ext3, 0u);
-    wr(kCtl4 + kCtlLayer5Ext4, dual ? (2u << 4) : 0u); /* DMA5 @ STAGE_0 */
-
-    wr(kCtl4 + kCtlMerge3dFlush, dual ? kMerge3d2Bit : 0u);
-    wr(kCtl4 + kCtlIntfFlush, 1u);
-    wr(kCtl4 + kCtlPeriphFlush, 1u);
-    uint32_t flush = pipe.flush | kCtlFlushLm4 | kCtlFlushCtl | kCtlFlushPeriph | kCtlFlushIntf;
-    if (dual) flush |= kCtlFlushDma5 | kCtlFlushLm5 | kCtlFlushMerge3d;
-    wr(kCtl4 + kCtlFlush, flush);
-    wr(kCtl4 + kCtlStart, 1u);
-
-    /* 6. Enable INTF_0 timing engine & hardware VSync IRQ (SPI 83 bit 25) */
+    commitRoute(pipe, dual, w, h, 0u);
     wr(kIntf0 + kIntfTimingEn, 1u);
-    if (dock) armSignatures();
+    armSignatures(dual);
+    gScanout.solid = solidBlack;
+    gScanout.firstContent = solidBlack;
+    gScanout.repairing = false;
+    gScanout.lastRouteFault = 0u;
     tb710fu_ext_vblank_enable(true);
 
     gScanout.dual = dual;
@@ -848,7 +926,7 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
     uint32_t h = height ? height : gScanout.outH;
     uint32_t effIova = iova ? iova : gScanout.safeIova;
     uint32_t effStride = stride ? stride : gScanout.curStride;
-    if (!effIova || (!iova && !solidBlack) || w > gScanout.outW || h > gScanout.outH ||
+    if (!effIova || (!iova && !solidBlack) || w != gScanout.outW || h != gScanout.outH ||
         (gScanout.dual && (w & 1u)) || effStride < w * 4u || effStride > 0xffffu ||
         (uint64_t)effStride * h > (32ull << 20)) {
         __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);
@@ -900,12 +978,20 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
         programPipe(kSsppDma5, sliceW, w - sliceW, w, h, effIova, effStride, solidFill);
         flush |= kCtlFlushDma5 | kCtlFlushLm5;
     }
-    wr(kCtl4 + kCtlFlush, flush);
+    // The first real surface replaces a solid-fill staging frame. Publish
+    // mixer + INTF together once with live pixels, not on every page flip.
+    if (!solidFill && gScanout.firstContent) {
+        commitRoute(gScanout.pipe, dual, w, h, flush);
+        gScanout.firstContent = false;
+    } else {
+        wr(kCtl4 + kCtlFlush, flush);
+    }
+    gScanout.solid = solidFill;
     if (gScanout.dock && (pattern != gScanout.appliedPattern || change)) {
         gScanout.appliedPattern = pattern;
         gScanout.patternFrame = frameCount();
         gScanout.patternSettling = true;
-        armSignatures();
+        armSignatures(dual);
     }
     gScanout.curIova = effIova;
     gScanout.curStride = effStride;
