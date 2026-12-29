@@ -145,12 +145,8 @@ if [ "$render" -eq 1 ]; then
     "${swift[@]}" -warnings-as-errors -framework AppKit -framework SwiftUI \
         "$ui/OPDInteractionCore.swift" "$ui/TBPenHUD.swift" "$root/tests/pen_hud.swift" -o "$tests/pen-hud"
     pen_png="$app/Contents/Resources/TabPenPro.png"
-    if [ -n "${OPD_TAB_PEN_PRO_PNG:-}" ]; then
-        cmp "$OPD_TAB_PEN_PRO_PNG" "$pen_png"
-        "$tests/pen-hud" "$tests/render" "$pen_png"
-    else
-        "$tests/pen-hud" "$tests/render"
-    fi
+    cmp "$ui/Resources/TabPenPro.png" "$pen_png"
+    "$tests/pen-hud" "$tests/render" "$pen_png"
     "${swift[@]}" -warnings-as-errors -framework AppKit -framework SwiftUI -framework CoreAudio \
         "$ui/TB710FUAudio.swift" "$ui/TB710FUAudioView.swift" "$root/tests/audio_view.swift" -o "$tests/audio-view"
     "$tests/audio-view" "$tests/render"

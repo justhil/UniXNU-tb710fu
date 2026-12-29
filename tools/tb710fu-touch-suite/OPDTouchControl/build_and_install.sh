@@ -238,11 +238,7 @@ echo "==> [5/5] Signing appex & app..."
 # binds by Team ID + Bundle ID instead of volatile ad-hoc CDHash across rebuilds.
 # Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name.
 cp "$SCRIPT_DIR/../LICENSE.OPPO" "$APP/Contents/Resources/"
-# A local build can use the owner's original transparent Parker thumbnail.
-# Never fetch, bundle or redistribute firmware as part of the source tree.
-if [ -n "${OPD_TAB_PEN_PRO_PNG:-}" ]; then
-  cp "$OPD_TAB_PEN_PRO_PNG" "$APP/Contents/Resources/TabPenPro.png"
-fi
+cp "$SCRIPT_DIR/Resources/TabPenPro.png" "$APP/Contents/Resources/TabPenPro.png"
 SIGN_ID="${OPD_CODESIGN_ID:-}"
 SIGN_DESC="explicit"
 if [ -z "$SIGN_ID" ]; then
