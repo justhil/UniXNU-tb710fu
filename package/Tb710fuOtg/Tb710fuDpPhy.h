@@ -222,10 +222,9 @@ static bool ensureMapped() {
 
 static bool enableCoreClocks() {
     if (!ensureMapped()) return false;
-    (void)enableCbcr(gPhy.dispCc, kDispCcAhbCbcr);
-    (void)updateRcgr(gPhy.dispCc, kDispCcDptx0AuxCmdRcgr, kDispCcDptx0AuxCfgRcgr, 0x00000001u);
-    (void)enableCbcr(gPhy.dispCc, kDispCcDptx0AuxCbcr);
-    return true;
+    return enableCbcr(gPhy.dispCc, kDispCcAhbCbcr) &&
+           updateRcgr(gPhy.dispCc, kDispCcDptx0AuxCmdRcgr, kDispCcDptx0AuxCfgRcgr, 0x00000001u) &&
+           enableCbcr(gPhy.dispCc, kDispCcDptx0AuxCbcr);
 }
 
 static bool initAux(bool reverse, bool dpOnly4Lane) {
@@ -314,10 +313,11 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxCfg9, 0x03u);
     wr(gPhy.qmp, kOffDpPhy + kPhyAuxIntMask, 0x1fu);
 
-    /* Re-enable DISP_CC AHB + DPTX0 AUX clock (parent 0 = BI_TCXO 19.2 MHz) */
-    (void)enableCbcr(gPhy.dispCc, kDispCcAhbCbcr);
-    (void)updateRcgr(gPhy.dispCc, kDispCcDptx0AuxCmdRcgr, kDispCcDptx0AuxCfgRcgr, 0x00000001u);
-    (void)enableCbcr(gPhy.dispCc, kDispCcDptx0AuxCbcr);
+    /* Recheck AHB + AUX after QMP reset, before any AUX transaction. */
+    if (!enableCoreClocks()) {
+        gPhy.auxReady = false;
+        return false;
+    }
 
     gPhy.reverse = reverse;
     gPhy.dpOnly4Lane = dpOnly4Lane;
@@ -421,9 +421,12 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     /* Enable DISP_CC DPTX0 link clocks (parent 1 = DP0_PHY_PLL_LINK_CLK, src_sel = 1 << 8).
      * Do NOT overwrite kDispCcDptx0LinkDiv (0x8188): in Linux dispcc-sm8550.c it is
      * clk_regmap_div_ro_ops (hardware-configured read-only divider). */
-    (void)updateRcgr(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr, kDispCcDptx0LinkCfgRcgr, (1u << 8) | 1u);
-    (void)enableCbcr(gPhy.dispCc, kDispCcDptx0LinkCbcr);
-    (void)enableCbcr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr);
+    if (!updateRcgr(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr, kDispCcDptx0LinkCfgRcgr, (1u << 8) | 1u) ||
+        !enableCbcr(gPhy.dispCc, kDispCcDptx0LinkCbcr) ||
+        !enableCbcr(gPhy.dispCc, kDispCcDptx0LinkIntfCbcr)) {
+        printf("TB710FU DP: DPTX0 link clock did not start\n");
+        return false;
+    }
     gPhy.linkClkOn = true;
 
     /* Lane bias & driver enable after link clock */

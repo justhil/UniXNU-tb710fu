@@ -104,11 +104,21 @@ namespace Wire {
 constexpr uint64_t dp = 0x0af54000ull, intf = 0x0ae35000ull;
 struct Stimulus {
     bool enabled, noEvent, noReady, fail205, stuckEvent, train;
+    bool loseConfig, freezePattern, failFirstPattern, stuckLinkClock, droppedLive, clockedReset;
+    unsigned clockedPulses, badPattern, idleUs, lastState, patterns;
     unsigned frameUs, delayUs, videoUs, pulses, resets, lastCtrl, fifo, reads205;
 } bus;
 static void onWrite() {
     if (!bus.enabled) return;
-    if (mmio32(dp + 0x10) == 1) ++bus.resets;
+    const bool clocked = (mmio32(0x0af08040) & 0x80000001u) == 1u &&
+                         (mmio32(0x0af08048) & 0x80000001u) == 1u;
+    auto &ml = mmio32(dp + 0x1000), &state = mmio32(dp + 0x1004);
+    if (mmio32(dp + 0x10) & 1u) ++bus.resets;
+    if (bus.train && !clocked) {
+        // Observe register contents *at* clock removal, not after a later reset.
+        if ((ml & 1u) || state || mmio32(dp + 0x10d0) || mmio32(dp + 0x115c)) bus.droppedLive = true;
+        bus.clockedReset = false;
+    }
     auto &event = mmio32(dp + 0x24);
     if (event & 2u) event = bus.stuckEvent ? 1u : 0u;
     auto &data = mmio32(dp + 0x234), &ctrl = mmio32(dp + 0x238);
@@ -126,14 +136,34 @@ static void onWrite() {
             mmio32(dp + 0x20) = 8u;
         }
         if ((ctrl & 0x300) == 0x300) mmio32(dp + 0x20) = 1u << 18; // no I2C EDID
-        const auto state = mmio32(dp + 0x1004);
-        if (state == 1 || state == 2) mmio32(dp + 0x1040) = state << 3;
+        // Only an edge on STATE_CTRL submits a pattern. During teardown the
+        // old value is still readable between MAINLINK_DISABLE and STATE_CTRL=0.
+        if (state != bus.lastState && (state == 1 || state == 2 || state == 4)) {
+            ++bus.patterns;
+            if (!clocked || !(ml & 1u) || !(mmio32(dp + 0x230) & 1u) ||
+                !mmio32(dp + 0x1008) || !(mmio32(dp + 0x1044) & 31u)) ++bus.badPattern;
+            // A previous SEND_VIDEO can leave 0x8001 visible. The video bit is not TPS1.
+            if (!bus.freezePattern && bus.clockedReset && !(bus.failFirstPattern && bus.clockedPulses == 1))
+                mmio32(dp + 0x1040) = state << 3;
+        }
     }
+    bus.lastState = state;
     bus.lastCtrl = ctrl;
     if (data == 0x80000001u) data = bus.fifo << 8;
 }
 static void delay(unsigned us) {
     if (!bus.enabled) return;
+    if (bus.train && mmio32(dp + 0x1004) == 0x100u) bus.idleUs += us;
+    if (bus.train && us >= 1000u && (mmio32(dp + 0x10) & 1u) &&
+        (mmio32(0x0af08040) & 0x80000001u) == 1u && (mmio32(0x0af08048) & 0x80000001u) == 1u &&
+        (mmio32(dp + 0x1000) & 1u)) {
+        ++bus.clockedPulses;
+        bus.clockedReset = true;
+        if (bus.loseConfig) {
+            mmio32(dp + 0x1000) = mmio32(dp + 0x1008) = mmio32(dp + 0x1044) = 0u;
+            mmio32(dp + 0x230) = 0u;
+        }
+    }
     if (mmio32(intf) & 1u) {
         bus.delayUs += us;
         if (bus.frameUs && bus.delayUs >= bus.frameUs) {
@@ -243,6 +273,7 @@ void IODelay(unsigned int us) {
             mmio32(0x0af00000ULL + off) &= ~1u;
         }
         for (uint32_t off : {0x8040u, 0x8044u, 0x8048u, 0x8050u, 0x8058u}) {
+            if (Wire::bus.stuckLinkClock && off == 0x8048u) continue;
             mmio32(0x0af00000ULL + off) &= ~(1u << 31);
         }
         /* Emulate SM8650 DPU CTL_4 flush auto-clear and CTL_SW_RESET self-clear on live VSync */
@@ -319,16 +350,13 @@ extern "C" size_t tb710fu_crash_ring_copy(char *out, size_t cap, int) {
 }
 
 extern "C" int tb710fu_geni_prepare(Tb710fuGeni *, const Tb710fuGeniIo *, uint8_t, int) { return 0; }
-extern "C" int tb710fu_geni_write(Tb710fuGeni *, const uint8_t *buf, uint32_t len) {
-    if (len >= 2u) {
-        static uint8_t curPage = 0u;
-        uint8_t reg = buf[0];
-        if (reg == 0x00u) curPage = buf[1];
-        uint16_t fullReg = static_cast<uint16_t>((static_cast<uint16_t>(curPage) << 8) | reg);
-        gWcdRegs[fullReg] = buf[1];
-        gWcdWrites.push_back({fullReg, buf[1]});
-    }
-    return 0;
+extern "C" int tb710fu_geni_write(Tb710fuGeni *geni, const uint8_t *buf, uint32_t len) {
+    if (!geni || !buf || len != 2u || geni->phase != Tb710fuGeniIdle) return Tb710fuGeniErrState;
+    const uint16_t fullReg = buf[0] ? static_cast<uint16_t>((gWcdRegs[0] << 8) | buf[0]) : 0;
+    gWcdRegs[fullReg] = buf[1];
+    gWcdWrites.push_back({fullReg, buf[1]});
+    geni->phase = Tb710fuGeniWriteDone;
+    return Tb710fuGeniOk;
 }
 extern "C" int tb710fu_geni_read(Tb710fuGeni *geni, const uint8_t *cmd, uint32_t cmdLen, uint32_t readLen) {
     if (geni && cmd && cmdLen == 1u && readLen) {
@@ -337,13 +365,16 @@ extern "C" int tb710fu_geni_read(Tb710fuGeni *geni, const uint8_t *cmd, uint32_t
             uint16_t fullReg = static_cast<uint16_t>((static_cast<uint16_t>(curPage) << 8) | (cmd[0] + i));
             geni->rx[i] = gWcdRegs.count(fullReg) ? gWcdRegs[fullReg] : 0u;
         }
-        geni->phase = Tb710fuGeniIdle;
+        geni->phase = Tb710fuGeniReadDone;
+        return Tb710fuGeniOk;
     }
-    return Tb710fuGeniOk;
+    return Tb710fuGeniErrState;
 }
 extern "C" int tb710fu_geni_poll(Tb710fuGeni *geni) {
-    if (geni) geni->phase = Tb710fuGeniIdle;
-    return Tb710fuGeniOk;
+    if (!geni || geni->phase == Tb710fuGeniIdle) return Tb710fuGeniPending;
+    assert(geni->phase == Tb710fuGeniWriteDone || geni->phase == Tb710fuGeniReadDone);
+    geni->phase = Tb710fuGeniIdle;
+    return Tb710fuGeniDone;
 }
 extern "C" int tb710fu_geni_timeout(Tb710fuGeni *geni) {
     if (geni) geni->phase = Tb710fuGeniIdle;
@@ -862,7 +893,7 @@ static void testGopSupportStartAndExtAbiInvariants() {
 static void initStreamTest() {
     if (DpCtrl::gDp.lock) IOLockFree(DpCtrl::gDp.lock);
     initFakeRegions();
-    DpPhy::gPhy = {}; DpScanout::gScanout = {}; DpCtrl::gDp = {};
+    Wcd939x::gWcd = {}; DpPhy::gPhy = {}; DpScanout::gScanout = {}; DpCtrl::gDp = {};
     auto &d = DpCtrl::gDp;
     d.lock = IOLockAlloc();
     assert(DpPhy::initAux(false, false));
@@ -872,6 +903,61 @@ static void initStreamTest() {
     assert(DpPhy::configureLink(5400, 2, false));
     Wire::bus.enabled = true;
     Wire::bus.frameUs = 16000;
+}
+
+static void testLinkRetrain() {
+    using namespace Wire;
+    auto &d = DpCtrl::gDp;
+    const auto m = DpCtrl::makeCeaMode(16);
+    auto start = [&]() { return tb710fu_dp_dpu_start(&m, 0x26000000u, 7680, true); };
+    for (bool lose : {false, true}) {
+        initStreamTest();
+        d.tps3Capable = d.enhancedFraming = true;
+        assert(start() && d.stage == 5);
+        bus.train = true;
+        bus.loseConfig = lose;
+        mmio32(dp + 0x1040) = 0x8001u;
+        mmio32(dp + 0x10) = 0x40u; // unrelated AHB control bits must survive the pulse
+        assert(tb710fu_dp_dpu_stop());
+        assert(start() && d.stage == 5 && bus.pulses == 2);
+        assert(bus.clockedPulses == 1 && bus.patterns == 2 && !bus.droppedLive && !bus.badPattern);
+        assert(bus.idleUs >= 2000);
+        assert(mmio32(dp + 0x10) == 0x40u && (mmio32(dp + 0x1044) & 31u) == 8u);
+        assert(DpCtrl::finishDisconnectHardwareLocked() && !bus.droppedLive && !DpPhy::gPhy.linkClkOn);
+    }
+    initStreamTest();
+    assert(start() && tb710fu_dp_dpu_stop());
+    bus.train = bus.freezePattern = true;
+    mmio32(dp + 0x1040) = 0x8001u;
+    assert(!start() && d.lastErr == -110 && d.stage == -4 && bus.pulses == 1);
+    assert(!DpScanout::isActive() && !d.firstFrame && !d.sinkSyncValid && !d.lastIntr2);
+    assert(d.tps1Timeouts == 1 && d.clockedResets == 1 && d.lastMlReady == 0x8001u);
+    assert(DpCtrl::finishDisconnectHardwareLocked() && !bus.droppedLive);
+    assert(bus.patterns == 1 && !bus.badPattern);
+    // Force the first rate to time out. The next one must get a fresh pulse,
+    // while keeping USB alive and not carrying a positive event across attempts.
+    initStreamTest();
+    bus.train = bus.failFirstPattern = true;
+    d.bistWanted = true;
+    d.orientation = 1;
+    DpCtrl::processWork();
+    assert(d.stage == 5 && d.bistActive && d.trainedRateMbps == 2700u && d.trainedLanes == 2);
+    assert(d.trainingAttempts == 2 && d.clockedResets == 2 && d.tps1Timeouts == 1);
+    assert(!bus.droppedLive && !bus.badPattern && bus.pulses == 1 && bus.patterns == 3);
+    assert(Wcd939x::gWcd.lastRc == 0 && Wcd939x::gWcd.dbgEn == 0xf8u && Wcd939x::gWcd.dbgSel0 == 0x94u);
+    assert(DpCtrl::finishDisconnectHardwareLocked() && Wcd939x::gWcd.dbgEn == 0x98u);
+    initStreamTest();
+    assert(DpCtrl::finishDisconnectHardwareLocked());
+    assert(DpPhy::initAux(false, false));
+    bus.train = bus.stuckLinkClock = true;
+    mmio32(0x0af08048u) = 1u << 31;
+    assert(!DpCtrl::trainLink(5400, 2, false, true, true) && d.lastErr == -101);
+    assert(!DpPhy::gPhy.linkClkOn && !bus.clockedPulses && !bus.patterns && !bus.droppedLive);
+    assert(DpCtrl::finishDisconnectHardwareLocked());
+    mmio32(0x0af080a4u) = 1u << 31;
+    assert(!DpPhy::enableCoreClocks() && !DpPhy::initAux(false, false) && !DpPhy::gPhy.auxReady);
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testLinkRetrain (0x8001, clocked reset, AUX replay, TPS timeout, clock guard)\n");
 }
 
 static void testStreamGuards() {
@@ -1053,6 +1139,7 @@ static void testSubmissionAndWork() {
 int main() {
     testDpPhy();
     testStreamGuards();
+    testLinkRetrain();
     testSubmissionAndWork();
     testTimingGuards();
     testDpScanout();

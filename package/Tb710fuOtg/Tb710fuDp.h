@@ -185,6 +185,7 @@ struct State {
     uint32_t lastMlReady;
     uint32_t lastLinkRateTry;
     uint32_t lastIntr2;
+    uint32_t trainingAttempts, clockedResets, tps1Timeouts;
 };
 
 static State gDp = {};
@@ -596,6 +597,7 @@ static bool setPatternStateBit(uint32_t stateBit) {
     for (unsigned i = 0; i < 400u; ++i) {
         const uint32_t ml = rd(kLink + kRegMainlinkReady);
         gDp.lastMlReady = ml;
+        if (ml == UINT32_MAX) return false;
         if (ml & readyBit) return true;
         IODelay(50);
     }
@@ -611,37 +613,98 @@ static int writeLaneLevels(uint32_t linkRateMbps, uint32_t lanes, uint8_t v, uin
     return auxDpcdWrite(0x00103u, laneBuf, lanes);
 }
 
+// Only after DPU drain. A video indication (e.g. 0x8001) can outlive the
+// stream; leave neither PUSH_IDLE nor CRC generation latched across clock gating.
+static void stopSourceLocked() {
+    if (!gDp.mapped) return;
+    const auto &phy = DpPhy::gPhy;
+    if (phy.pixelClkOn) {
+        wr(kP0 + kRegTpgMainCtrl, 0u);
+        wr(kP0 + kRegTimingEngineEn, 0u);
+        wr(kP0 + kRegBistEnable, 0u);
+    }
+    if (!phy.linkClkOn) return;
+    const uint32_t ctrl = rd(kLink + kRegMainlinkCtrl);
+    if ((ctrl & 1u) && phy.pixelClkOn) {
+        wr(kLink + kRegStateCtrl, 1u << 8); // PUSH_IDLE only for a running stream
+        IODelay(2000);
+    }
+    wr(kLink + kRegMainlinkCtrl, ctrl & ~1u);
+    wr(kLink + kRegStateCtrl, 0u);
+    wr(kLink + kRegSrcCrcCtrl, 0u);
+    wr(kLink + kRegMisrCtrl, 0u);
+}
+
+static void powerDownSourceLocked(bool keepAux) {
+    stopSourceLocked();
+    DpPhy::powerOff(keepAux);
+    if (keepAux) IODelay(1000);
+}
+
+static void resetController() {
+    const uint32_t reset = rd(kAhb + kRegSwReset);
+    wr(kAhb + kRegSwReset, reset | 1u);
+    IODelay(1000);
+    wr(kAhb + kRegSwReset, reset & ~1u);
+}
+
+static void configureSource(uint32_t lanes, bool enhanced) {
+    wr(kLink + kRegLaneMapping, 0xe4u);
+    wr(kLink + kRegHbr2ScramReset, 0x2000u);
+    wr(kLink + kRegCompModeCtrl, 0u);
+    uint32_t cfg = (2u << 13) | ((lanes - 1u) << 4) | (1u << 8) | 0x07u;
+    if (enhanced) cfg |= 0x40u;
+    wr(kLink + kRegConfigCtrl, cfg);
+    wr(kLink + kRegMisc1Misc0, (1u << 5) | 1u); // synchronous RGB, 8 bpc
+    const uint32_t safeLevel = lanes >= 4u ? 5u : (lanes == 2u ? 8u : 14u);
+    wr(kLink + kRegMainlinkLevels, (rd(kLink + kRegMainlinkLevels) & 0xfe0u) | safeLevel);
+}
+
+static void enableTrainingSource(uint32_t lanes, bool enhanced) {
+    wr(kLink + kRegStateCtrl, 0u);
+    configureSource(lanes, enhanced);
+    uint32_t ctrl = rd(kLink + kRegMainlinkCtrl);
+    ctrl &= ~(3u | (1u << 8) | (3u << 23));
+    ctrl |= 1u << 25; // FB_BOUNDARY_SEL, non-MST
+    wr(kLink + kRegMainlinkCtrl, ctrl);
+    wr(kLink + kRegMainlinkCtrl, ctrl | 2u);
+    wr(kLink + kRegMainlinkCtrl, ctrl);
+    wr(kLink + kRegMainlinkCtrl, ctrl | 1u);
+}
+
+static void clearStreamEvidence() {
+    gDp.lastIntr2 = gDp.lastMlReady = 0u;
+    gDp.sinkSync205 = 0xffu;
+    gDp.sinkSyncValid = gDp.firstFrame = false;
+    gDp.bistActive = false;
+}
+
 static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool enhanced, bool tps3) {
+    ++gDp.trainingAttempts;
     gDp.lastLinkRateTry = linkRateMbps;
     memset(gDp.lastTrainSt, 0, sizeof(gDp.lastTrainSt));
-    gDp.lastMlReady = 0u;
+    clearStreamEvidence();
+    gDp.lastErr = 0;
+    const uint8_t d0 = 0x01u;
+    (void)auxDpcdWrite(0x00600u, &d0, 1u);
+    IODelay(2000);
 
-    /* Never write kLink registers before DpPhy::configureLink() enables DPTX0_LINK_CLK */
+    // No LINK MMIO until both DISP_CC branches are confirmed running.
     if (!DpPhy::configureLink(linkRateMbps, lanes, reverse)) {
         gDp.lastErr = -101;
         return false;
     }
-    wr(kLink + kRegStateCtrl, 0u);
-
-    uint32_t mlCtrl = rd(kLink + kRegMainlinkCtrl);
-    mlCtrl &= ~(0x02u | 0x01u | (3u << 23));
-    wr(kLink + kRegMainlinkCtrl, mlCtrl);
-    wr(kLink + kRegMainlinkCtrl, mlCtrl | 0x02u);
-    IODelay(1000);
-    wr(kLink + kRegMainlinkCtrl, mlCtrl);
-    IODelay(200);
-    wr(kLink + kRegMainlinkCtrl, mlCtrl | 0x01u | 0x02000000u);
-
-    wr(kLink + kRegLaneMapping, 0xe4u);
-    uint32_t cfg = (2u << 13) | ((lanes - 1u) << 4) | (1u << 8) | 0x04u | 0x02u | 0x01u;
-    if (enhanced) cfg |= 0x40u;
-    wr(kLink + kRegConfigCtrl, cfg);
-    wr(kLink + kRegHbr2ScramReset, 0x2000u);
-    wr(kLink + kRegCompModeCtrl, 0u);
-
-    const uint8_t d0 = 0x01u;
-    (void)auxDpcdWrite(0x00600u, &d0, 1u);
-    IODelay(2000);
+    // SM8650: the early AUX reset runs with link_clk gated and cannot substitute
+    // for this pulse after MAINLINK_ENABLE (Caihong dpTrainAt / Sheng dpTrainAt).
+    enableTrainingSource(lanes, enhanced);
+    resetController();
+    ++gDp.clockedResets;
+    if (!(rd(kLink + kRegMainlinkCtrl) & 1u)) enableTrainingSource(lanes, enhanced);
+    if (!(rd(kAux + kRegAuxCtrl) & 1u)) auxResetAndEnable();
+    if (!(rd(kLink + kRegMainlinkCtrl) & 1u) || !(rd(kAux + kRegAuxCtrl) & 1u)) {
+        gDp.lastErr = -112;
+        return false;
+    }
 
     uint8_t linkCfg[2];
     linkCfg[0] = (uint8_t)(linkRateMbps / 270u);
@@ -655,7 +718,10 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
 
     /* Stage 1: Clock Recovery (TPS1) */
     if (!setPatternStateBit(1u)) {
+        ++gDp.tps1Timeouts;
         gDp.lastErr = -110;
+        printf("TB710FU DP: TPS1 timeout %ux%u ctrl=%x state=%x ml=%x\n", lanes, linkRateMbps,
+               rd(kLink + kRegMainlinkCtrl), rd(kLink + kRegStateCtrl), gDp.lastMlReady);
         return false;
     }
     const uint8_t pat1 = 0x21u;
@@ -748,10 +814,7 @@ static void beginStreamAttemptLocked() {
     ++gDp.streamAttempt;
     gDp.stage = 4;
     gDp.lastErr = 0;
-    gDp.lastIntr2 = gDp.lastMlReady = 0u;
-    gDp.sinkSync205 = 0xffu;
-    gDp.sinkSyncValid = gDp.firstFrame = false;
-    gDp.bistActive = false;
+    clearStreamEvidence();
 }
 
 static bool failStreamLocked(int error) {
@@ -842,12 +905,8 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
         return failStreamLocked(-120);
     wr(kP0 + kRegDscDto, 0u);
 
-    /* Re-apply lane mapping, CONFIG_CTRL, MISC1_MISC0 with pixel0_clk active */
-    wr(kLink + kRegLaneMapping, 0xe4u);
-    uint32_t cfg = (2u << 13) | ((gDp.trainedLanes - 1u) << 4) | (1u << 8) | 0x04u | 0x02u | 0x01u;
-    if (gDp.enhancedFraming) cfg |= 0x40u;
-    wr(kLink + kRegConfigCtrl, cfg);
-    wr(kLink + kRegMisc1Misc0, (1u << 5) | 0x01u); /* 8bpc RGB synchronous clock */
+    /* Re-apply source format after the pixel clock has been enabled. */
+    configureSource(gDp.trainedLanes, gDp.enhancedFraming);
 
     /* Exact SM8650 MVID / NVID (uses FULL pixel_clock_khz, NOT widebus-halved pixel0_clk) */
     const uint32_t lclkKhz = gDp.trainedRateMbps * 100u; /* symbol rate in kHz */
@@ -954,13 +1013,9 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
         gDp.bistActive = false;
     }
 
-    const uint32_t safeLevel = (gDp.trainedLanes >= 4u) ? 5u : ((gDp.trainedLanes == 2u) ? 8u : 14u);
-    wr(kLink + kRegMainlinkLevels, (rd(kLink + kRegMainlinkLevels) & 0xfe0u) | safeLevel);
     uint32_t ml = rd(kLink + kRegMainlinkCtrl);
     ml &= ~(3u << 23);
     wr(kLink + kRegMainlinkCtrl, ml | 1u | (1u << 25));
-    wr(kLink + kRegHbr2ScramReset, 0x2000u);
-    wr(kLink + kRegCompModeCtrl, 0u);
     DpPhy::pulseStreamMisr();
     wr(kLink + kRegMisrCtrl, 0x501u);
     wr(kLink + kRegSrcCrcCtrl, 0x101u);
@@ -1012,9 +1067,7 @@ static bool probeAuxWithPolarityLocked(bool reverse, bool dpOnly4Lane) {
     }
 
     dpCrashMark("dp:phy_aux");
-    wr(kAhb + kRegSwReset, 1u);
-    IODelay(1000);
-    wr(kAhb + kRegSwReset, 0u);
+    resetController();
     gDp.hwVersion = rd(kAhb + kRegHwVersion);
     wr(kAhb + kRegPhyCtrl, 0x05u);
     IODelay(1000);
@@ -1039,21 +1092,8 @@ static bool finishDisconnectHardwareLocked() {
         gDp.lastErr = -125;
         return false;
     }
-    if (gDp.mapped) {
-        /* NEVER touch DP P0 without pixel0_clk or DP LINK without link_clk (SM8650 NoC hang!). */
-        if (DpPhy::gPhy.pixelClkOn) {
-            wr(kP0 + kRegTpgMainCtrl, 0u);
-            wr(kP0 + kRegTimingEngineEn, 0u);
-            wr(kP0 + kRegBistEnable, 0u);
-        }
-        if (DpPhy::gPhy.linkClkOn) {
-            wr(kLink + kRegStateCtrl, 1u << 8); /* PUSH_IDLE */
-            IODelay(200);
-            wr(kLink + kRegMainlinkCtrl, 0u);
-        }
-    }
     dpCrashMark("dp:phy_off");
-    DpPhy::powerOff(false);
+    powerDownSourceLocked(false);
     (void)Wcd939x::configure(gDp.orientation == 1u, false, true);
     gDp.stage = gDp.faultHold ? -5 : 0;
     gDp.lastErr = gDp.faultHold;
@@ -1114,9 +1154,7 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
     }
     gDp.activeModeValid = false;
     gDp.modeCount = gDp.trainedRateMbps = gDp.trainedLanes = 0;
-    gDp.sinkSync205 = 0xffu;
-    gDp.sinkSyncValid = gDp.bistActive = gDp.firstFrame = false;
-    gDp.lastIntr2 = gDp.lastMlReady = 0;
+    clearStreamEvidence();
     if (!DpPhy::enableCoreClocks()) {
         gDp.stage = -2;
         gDp.lastErr = -19;
@@ -1229,7 +1267,7 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
     dpCrashMark("dp:train");
     bool trained = false;
     for (unsigned i = 0; i < nTries && !trained; ++i) {
-        if (i > 0u) DpPhy::powerOff(true); /* keep AUX alive between retries */
+        if (i > 0u) powerDownSourceLocked(true);
         trained = trainLink(tries[i].rate, tries[i].lanes, reverse, enhanced, tps3);
     }
     if (!trained) {
@@ -1342,7 +1380,8 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              "link=(%ux%uMbps sw=%u pre=%u) bist=%d "
              "dpu=(active=%d dual=%d frames=%u flips=%u errs=%u pctl=%x g=%x fl=%x fp=%x ln=%u a=%x op=%x) "
              "ext=(conn=%u %ux%u@%u tid=%u ok=%u rej=%u/%u flip=%u ret=%u vs=%u hp=%u irq=%u p=%u/%u/%u/%u px=%u/%u:%08x/%08x) "
-             "stream=(id=%u fm=%d tpg=%d hold=%d first=%d event=%d ready=%d rxValid=%d latch=%u failed=%u timeout=%u)",
+             "stream=(id=%u fm=%d tpg=%d hold=%d first=%d event=%d ready=%d rxValid=%d latch=%u failed=%u timeout=%u) "
+             "train=(attempts=%u resets=%u tps1Timeouts=%u)",
              gDp.stage, gDp.lastErr, gDp.hwVersion,
              gDp.altNotifyCount, gDp.port, gDp.orientation, gDp.muxCtrl, gDp.svid,
              gDp.pinAssignment, gDp.hpdState, gDp.hpdIrq,
@@ -1371,8 +1410,8 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
              ext[18], ext[16], ext[17], ext[19],
              ext[12], ext[13], ext[14], ext[15],
              gDp.streamAttempt, gDp.forceMode, gDp.bistWanted, gDp.faultHold, gDp.firstFrame,
-             (int)(gDp.lastIntr2 & 1u), (int)(gDp.lastMlReady & 1u), gDp.sinkSyncValid,
-             ext[20], ext[21], ext[22]);
+             (int)(gDp.lastIntr2 & 1u), (int)(gDp.stage == 5 && (gDp.lastMlReady & 1u)), gDp.sinkSyncValid,
+             ext[20], ext[21], ext[22], gDp.trainingAttempts, gDp.clockedResets, gDp.tps1Timeouts);
     IOLockUnlock(gDp.lock);
     return sysctl_handle_string(oid, buf, sizeof(buf), req);
 }
@@ -1744,17 +1783,10 @@ bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
         return false;
     }
 
-    /* Pause active DP video stream cleanly before switching pixel0_clk / MSA / TU */
+    /* Cut streams and rate changes share the same clock-safe teardown. */
     DpCtrl::gDp.stage = 4;
-    if (cut && DpPhy::gPhy.linkClkOn) {
-        DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 1u << 8); /* PUSH_IDLE */
-        IODelay(2000);
-        DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 0u);
-    }
-
-    /* Retrain link after a stream cut (HDMI dock bridges lose lock on resolution/refresh switch) */
     if (cut || !DpCtrl::linkStillLockedLocked()) {
-        DpPhy::powerOff(true);
+        DpCtrl::powerDownSourceLocked(true);
         if (!DpCtrl::trainLink(DpCtrl::gDp.trainedRateMbps, DpCtrl::gDp.trainedLanes,
                                DpCtrl::gDp.effectiveRev, DpCtrl::gDp.enhancedFraming,
                                DpCtrl::gDp.tps3Capable)) {
@@ -1799,7 +1831,7 @@ bool tb710fu_dp_dpu_stop(void) {
         DpCtrl::gDp.stage = -6;
         DpCtrl::gDp.lastErr = -125;
     } else if (active && DpCtrl::gDp.mapped && DpPhy::gPhy.linkClkOn) {
-        DpCtrl::wr(DpCtrl::kLink + DpCtrl::kRegStateCtrl, 1u << 8); /* PUSH_IDLE */
+        DpCtrl::stopSourceLocked();
         DpCtrl::gDp.dpuRestarting = true;
         if (DpCtrl::gDp.stage == 5) DpCtrl::gDp.stage = 4;
     }
