@@ -968,7 +968,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         }
         // A queued IRQ can predate the new submission, including a reentrant kick.
         if (nowAbs < presentation.startAbs) return;
-        if (presentation.latch(tb710fu_dp_dpu_frame_count(), tb710fu_dp_dpu_flush_pending())) {
+        if (presentation.latch(nowAbs - presentation.startAbs >= vsyncInterval)) {
             __atomic_fetch_add(&gExtStats[20], 1u, __ATOMIC_RELAXED);
             finishInflightSwapLocked();
             return;

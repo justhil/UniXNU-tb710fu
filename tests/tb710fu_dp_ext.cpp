@@ -1027,7 +1027,7 @@ static void testDockPattern() {
     };
     auto flip = [](bool blank = false) {
         IODelay(17000);
-        assert(tb710fu_dp_dpu_flip(blank ? 0 : 0x22000000, 7680, 1920, 1080, blank));
+        assert(tb710fu_dp_dpu_flip(blank ? 0 : 0x22000000, 7680, 1920, 1080, blank, nullptr));
     };
     initStreamTest();
     assert(select(1) == 16);
@@ -1113,7 +1113,7 @@ static void testDockPattern() {
     assert(select(1) == 16 && !pins && !s.barsIova && !s.requestedPattern && maps == 2);
     duringAllocation = nullptr;
     assert(!select(1) && pins == 1 && maps == 3);
-    assert(tb710fu_dp_dpu_flip(0x22000000, 5120, 1280, 720, false));
+    assert(tb710fu_dp_dpu_flip(0x22000000, 5120, 1280, 720, false, nullptr));
     assert(mmio32(dma + 0x24) == 5120 && cleaned[1280 * 360 + 640] == 0xffeb00ebu);
     IOLockLock(d.lock);
     assert(DpCtrl::finishDisconnectHardwareLocked() && !pins && unmaps == 2);
@@ -1133,8 +1133,9 @@ static void testDockFetch() {
     auto &s = DpScanout::gScanout;
     const auto m = DpCtrl::makeCeaMode(16);
     auto start = [&]() { return tb710fu_dp_dpu_start(&m, 0x2c000000u, 7680u, true); };
-    auto flip = [](bool blank = false) {
-        return tb710fu_dp_dpu_flip(blank ? 0u : 0x22000000u, 7680u, 1920u, 1080u, blank);
+    uint32_t frame = 0;
+    auto flip = [&](bool blank = false) {
+        return tb710fu_dp_dpu_flip(blank ? 0u : 0x22000000u, 7680u, 1920u, 1080u, blank, &frame);
     };
     initStreamTest();
     Wire::bus.train = true;
@@ -1159,7 +1160,7 @@ static void testDockFetch() {
     p = DpScanout::pixelDiag();
     assert(p.valid == 3 && !p.intf); // zero is a valid signature
     assert(selectPipe(3) == 22 && !selectPipe(4));
-    assert(!tb710fu_dp_dpu_flip(0, 7680, 1920, 1080, false));
+    assert(!tb710fu_dp_dpu_flip(0, 7680, 1920, 1080, false, nullptr));
     assert(flip(true) && s.pipe.id == 2 && s.requestedPipe == 4);
     assert(!DpScanout::pixelDiag().valid && (mmio32(ctl + 0x18) & (1u << 24)));
     IODelay(1000);
@@ -1170,9 +1171,11 @@ static void testDockFetch() {
     assert(mmio32(ctl + 0x18) == ((1u<<24) | (1u<<13) | (1u<<10) | (1u<<17) |
                                   (1u<<23) | (1u<<30) | (1u<<31)));
     mmio32(ctl + 0x18) = 1u << 24; // old pipe pending; pin old and new IOVAs
-    assert(tb710fu_dp_dpu_flush_pending());
+    assert(!tb710fu_dp_dpu_latched_after(frame, false));
     IODelay(1000);
-    assert(!tb710fu_dp_dpu_flush_pending());
+    assert(!DpScanout::flushPending());
+    IODelay(16000);
+    assert(tb710fu_dp_dpu_latched_after(frame, false));
     assert(!selectPipe(2));
     // Another active controller grabs rect1 between request and flip, even
     // though its FETCH mask doesn't yet include DMA2. Never write that pipe.
@@ -1222,7 +1225,7 @@ static void testDockFetch() {
     sysctl_req stale{&n, [] { ++DpCtrl::gDp.streamAttempt; }};
     assert(DpCtrl::dpPipeSysctl(nullptr, nullptr, 0, &stale) == 16 && s.requestedPipe == 4);
     assert(!selectPipe(2));
-    assert(tb710fu_dp_dpu_flip(0x22000000u, 5120u, 1280u, 720u, false) && s.pipe.id == 2);
+    assert(tb710fu_dp_dpu_flip(0x22000000u, 5120u, 1280u, 720u, false, nullptr) && s.pipe.id == 2);
     Wire::bus.stalledFlush = true;
     assert(!tb710fu_dp_dpu_stop() && DpScanout::isActive() && DpPhy::gPhy.pixelClkOn);
     assert((mmio32(ctl + 0x18) & ((1u << 24) | (1u << 13))) == ((1u << 24) | (1u << 13)));
@@ -1521,7 +1524,7 @@ static void testStreamGuards() {
     const auto before = mmio32(dp + 0x1004);
     assert(!tb710fu_dp_dpu_stop() && DpScanout::isActive());
     assert(mmio32(dp + 0x1004) == before && !DpScanout::gScanout.detachSubmitted);
-    assert(!tb710fu_dp_dpu_flip(0x20000000u, 7680, 1920, 1080, false));
+    assert(!tb710fu_dp_dpu_flip(0x20000000u, 7680, 1920, 1080, false, nullptr));
     assert(!DpScanout::gScanout.liveFlips);
     DpScanout::gScanout.inFlip = 0;
     assert(tb710fu_dp_dpu_stop() && !DpScanout::isActive());
@@ -1812,16 +1815,19 @@ static void testSubmissionAndWork() {
     assert(!present.submit(1, 0u, 7680, 1920, 1080, false, 1u));
     assert(present.shown == 0 && present.pending == -1 && !DpScanout::gScanout.liveFlips);
     assert(present.submit(1, 0x20000000u, 7680, 1920, 1080, false, 2u));
-    assert(!present.latch(present.frame, false));
-    assert(!present.latch(present.frame + 1, true));
+    assert(!present.latch(false));
+    bus.stalledFlush = true;
+    IODelay(17000);
+    assert(mmio32(intf + 0xac) != present.frame && !present.latch(true));
+    bus.stalledFlush = false;
     assert(present.shown == 0 && present.pending == 1);
     IODelay(17000);
-    assert(present.latch(tb710fu_dp_dpu_frame_count(), tb710fu_dp_dpu_flush_pending()));
+    assert(present.latch(true));
     assert(present.shown == 1 && present.pending == -1);
     mmio32(intf + 0xac) = 0xffffffffu;
     assert(present.submit(-1, 0x26000000u, 7680, 1920, 1080, true, 3u));
     IODelay(17000);
-    assert(present.latch(tb710fu_dp_dpu_frame_count(), tb710fu_dp_dpu_flush_pending()));
+    assert(mmio32(intf + 0xac) == 0u && present.latch(true));
     assert(present.shown == -1 && present.pending == -1);
 
     // Exercise the actual worker body and sysctl handlers. A real OUT must
@@ -2060,7 +2066,7 @@ static void testRouteTransitions() {
         assert(start(uhd) && bus.latchedMerge == 3 && bus.latchedRight == 0x80000000u);
         assert(mmio32(right + 8) == 1920u && mmio32(ctl + 0xcc) == 0x20);
         assert(mmio32(lm5 + 4) == 0x08700780u);
-        assert(!tb710fu_dp_dpu_flip(0x20000000, 7680, 1920, 1080, false));
+        assert(!tb710fu_dp_dpu_flip(0x20000000, 7680, 1920, 1080, false, nullptr));
         assert(tb710fu_dp_dpu_stop());
     }
     for (uint32_t mask : {1u << 23, 1u << 30, 1u << 31, 1u << 20, 1u << 14}) {
@@ -2084,23 +2090,24 @@ static void testRouteTransitions() {
     bus.frameUs = 0;
     assert(!tb710fu_dp_dpu_confirm(&uhd));
     bus.frameUs = 33333;
-    assert(tb710fu_dp_dpu_flip(0x20000000, 15360, 3840, 2160, false));
+    uint32_t submitted = 0;
+    assert(tb710fu_dp_dpu_flip(0x20000000, 15360, 3840, 2160, false, &submitted));
     IODelay(35000);
     mmio32(ctl + 0xcc) = 0;
-    assert(tb710fu_dp_dpu_flush_pending());
-    assert(mmio32(ctl + 0xcc) == 0x20 && tb710fu_dp_dpu_flush_pending());
+    assert(!tb710fu_dp_dpu_latched_after(submitted, true));
+    assert(mmio32(ctl + 0xcc) == 0x20 && !tb710fu_dp_dpu_latched_after(submitted, true));
     IODelay(35000);
-    assert(!tb710fu_dp_dpu_flush_pending() && d.trainingAttempts == seq);
+    assert(tb710fu_dp_dpu_latched_after(submitted, true) && d.trainingAttempts == seq);
     mmio32(right + 8) = 0;
-    assert(tb710fu_dp_dpu_flush_pending());
+    assert(!tb710fu_dp_dpu_latched_after(submitted, true));
     IODelay(35000);
     mmio32(right + 8) = 0;
-    assert(tb710fu_dp_dpu_flush_pending() && !mmio32(ctl + 0x18));
+    assert(!tb710fu_dp_dpu_latched_after(submitted, true) && !mmio32(ctl + 0x18));
     assert(tb710fu_dp_dpu_stop());
     initStreamTest();
     bus.train = true;
     assert(start(hd));
-    assert(tb710fu_dp_dpu_flip(0x20000000, 7680, 1920, 1080, false));
+    assert(tb710fu_dp_dpu_flip(0x20000000, 7680, 1920, 1080, false, nullptr));
     IODelay(20000);
     bus.dropEventPulse = bus.pulses + 1u;
     assert(!start(uhd));
@@ -2118,7 +2125,43 @@ static void testRouteTransitions() {
     printf("[PASS] testRouteTransitions (live 4K -> HD/QHD -> 4K, full commit, partial inputs)\n");
 }
 
+static void testEarlyLatch() {
+    using namespace Wire;
+    constexpr uint64_t ctl = 0x0ae01000ull + 0x19000u;
+    initStreamTest();
+    const auto mode = DpCtrl::makeCeaMode(95);
+    bus.train = true;
+    bus.frameUs = 33333;
+    assert(tb710fu_dp_dpu_start(&mode, 0x26000000, 15360, true));
+    auto &s = DpScanout::gScanout;
+    Tb710fuDpPresentation p = {};
+    p.reset(); p.shown = 0;
+    assert(p.submit(1, 0x20000000, 15360, 3840, 2160, false, 100));
+    const unsigned repairs = s.repairs;
+    bus.delayUs = 0;
+    IODelay(2000);  // CTL has cleared but INTF0 has not advanced
+    assert(!mmio32(ctl + 0x18) && mmio32(intf + 0xac) == p.frame);
+    mmio32(ctl + 0xcc) = 0;  // transient shadow on the right
+    for (unsigned i = 0; i < 20; ++i) {
+        assert(!p.latch(false));
+        assert(p.pins(0) && p.pins(1) && s.repairs == repairs);
+        IODelay(1500);
+    }
+    // A stalled counter still gets a bounded repair once a full period elapsed.
+    mmio32(intf) = 0;
+    assert(!p.latch(true));
+    assert(s.repairs == repairs + 1 && (mmio32(intf) & 1u) && mmio32(ctl + 0xcc) == 0x20);
+    assert(p.pins(0) && p.pins(1));
+    IODelay(34000);
+    assert(p.latch(true));
+    assert(!p.pins(0) && p.pins(1) && s.repairs == repairs + 1);
+    assert(tb710fu_dp_dpu_stop());
+    IOLockFree(DpCtrl::gDp.lock); DpCtrl::gDp.lock = nullptr;
+    printf("[PASS] testEarlyLatch (same frame, pinned pair, stopped counter, right replay)\n");
+}
+
 int main() {
+    testEarlyLatch();
     testFittedDesktop();
     testRouteTransitions();
     testDpPhy();

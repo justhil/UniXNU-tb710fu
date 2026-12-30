@@ -2064,13 +2064,15 @@ bool tb710fu_dp_dpu_confirm(const Tb710fuDpTiming *mode) {
 }
 
 bool tb710fu_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
-                         bool solid_black) {
+                         bool solid_black, uint32_t *submitted_frame) {
     using namespace DpCtrl;
     if (!gDp.lock) return false;
     IOLockLock(gDp.lock);
     const bool ok = gDp.stage == 5 && !gDp.bistActive && !gDp.retrainReq &&
                     DpPhy::gPhy.pixelClkOn && outputWantedLocked() &&
                     DpScanout::flip(iova, stride, width, height, solid_black);
+    // Capture the fence in the same clock/ownership epoch as the flush.
+    if (ok && submitted_frame) *submitted_frame = DpScanout::frameCount();
     IOLockUnlock(gDp.lock);
     return ok;
 }
@@ -2096,18 +2098,21 @@ bool tb710fu_dp_dpu_is_active(void) {
     return DpScanout::isActive();
 }
 
-bool tb710fu_dp_dpu_flush_pending(void) {
+bool tb710fu_dp_dpu_latched_after(uint32_t submitted_frame, bool check_stall) {
     using namespace DpCtrl;
-    if (!gDp.lock) return true;
+    if (!gDp.lock) return false;
     IOLockLock(gDp.lock);
-    const bool ready = gDp.stage == 5 && !gDp.bistActive && outputWantedLocked() &&
-                       !gDp.retrainReq && DpPhy::gPhy.pixelClkOn && DpScanout::routeSettled();
+    bool latched = false;
+    if (gDp.stage == 5 && !gDp.bistActive && outputWantedLocked() && !gDp.retrainReq &&
+        DpPhy::gPhy.pixelClkOn && DpScanout::isActive() && !DpScanout::isStopping()) {
+        // The 1.5ms timer often fires before the first eligible vblank. Do not
+        // inspect a partially latched route. After one period allow recovery
+        // even with a stopped counter, but never signal a same-frame swap.
+        const bool advanced = DpScanout::frameCount() != submitted_frame;
+        if (advanced || check_stall) latched = DpScanout::routeSettled() && advanced;
+    }
     IOLockUnlock(gDp.lock);
-    return !ready;
-}
-
-uint32_t tb710fu_dp_dpu_frame_count(void) {
-    return DpScanout::frameCount();
+    return latched;
 }
 
 bool tb710fu_dp_set_sink_power(bool on) {

@@ -52,13 +52,13 @@ void     tb710fu_dp_stream_fault(int error);
 bool     tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
                               uint32_t stride, bool solid_black);
 bool     tb710fu_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
-                             bool solid_black);
+                             bool solid_black, uint32_t *submitted_frame);
 bool     tb710fu_dp_dpu_stop(void);
 /* Confirm a complete live frame on the expected wire timing, not just an active flag. */
 bool     tb710fu_dp_dpu_confirm(const Tb710fuDpTiming *mode);
 bool     tb710fu_dp_dpu_is_active(void);
-bool     tb710fu_dp_dpu_flush_pending(void);
-uint32_t tb710fu_dp_dpu_frame_count(void);
+/* A polled frame cannot release a pin until INTF advanced AND CTL settled. */
+bool     tb710fu_dp_dpu_latched_after(uint32_t submitted_frame, bool check_stall);
 bool     tb710fu_dp_set_sink_power(bool on);
 
 void     tb710fu_ext_vblank_register(void (*cb)(uint64_t absTime, uint64_t contTime, void *ctx), void *ctx);
@@ -279,14 +279,13 @@ struct Tb710fuDpPresentation {
     bool pins(unsigned slot) const { return shown == int(slot) || pending == int(slot); }
     bool submit(int slot, uint32_t iova, uint32_t stride, uint32_t w, uint32_t h,
                 bool black, uint64_t now) {
-        if (!tb710fu_dp_dpu_flip(iova, stride, w, h, black)) return false;
+        if (!tb710fu_dp_dpu_flip(iova, stride, w, h, black, &frame)) return false;
         pending = slot;
-        frame = tb710fu_dp_dpu_frame_count();
         startAbs = now;
         return true;
     }
-    bool latch(uint32_t current, bool flushPending) {
-        if (flushPending || current == frame) return false;
+    bool latch(bool checkStall) {
+        if (!tb710fu_dp_dpu_latched_after(frame, checkStall)) return false;
         shown = pending;
         pending = -1;
         return true;
