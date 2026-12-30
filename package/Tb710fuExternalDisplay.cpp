@@ -551,8 +551,9 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         slot.memory = memory;
         slot.iova = iova;
         slot.used = directClock;
+        // Mapping only pins pages. The common submit path performs the full
+        // cache clean once for both the first frame and later slot hits.
         slot.uncached = native_legacy_pages_uncached(pageList, count);
-        if (!slot.uncached) native_legacy_clean_direct_descriptor(memory, 0ull, memLen);
         return pick;
     }
 

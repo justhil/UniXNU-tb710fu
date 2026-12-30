@@ -911,6 +911,16 @@ static void testGopSupportStartAndExtAbiInvariants() {
     const auto present = extDisp.substr(presentStart, presentEnd - presentStart);
     assert(present.find("kRequestMasks") == std::string::npos);
     assert(present.find("native_legacy_blank_state") == std::string::npos);
+    // A new cached mapping and a slot hit share the same coherency boundary.
+    // Keep the full clean after any diagnostic reads, just before DPU submit.
+    const char *clean = "native_legacy_clean_direct_descriptor(";
+    const auto direct = present.find("if (slotIdx >= 0)");
+    const auto sample = present.find("samplePixelsOnce(", direct);
+    const auto cached = present.find("if (!slot.uncached)", direct);
+    const auto sync = present.find(clean, direct);
+    const auto submit = present.find("submitFrameLocked(slotIdx", direct);
+    assert(direct < sample && sample < cached && cached < sync && sync < submit && submit != std::string::npos);
+    assert(extDisp.find(clean) == presentStart + sync && extDisp.rfind(clean) == presentStart + sync);
     /* Hardware INTF_0 VSync MUST be unmasked on hotplug IN & protected by IRQ spinlock */
     assert(extDisp.find("tb710fu_ext_vblank_enable(true)") != std::string::npos);
     assert(gopSupp.find("vblankLockIrq()") != std::string::npos);
