@@ -1920,12 +1920,23 @@ static void testFittedDesktop() {
             }
         }
     }
-    uint8_t table[32768] = {};
+    Tb710fuDpHalfTable lut;
+    auto &table = lut.code;
+    // Independent synthetic transition points, including a non-zero first
+    // code boundary. Poison uninitialised entries before checking every word.
+    uint16_t thresholds[255];
+    for (unsigned i = 0; i < 255; ++i) thresholds[i] = (i + 1u) * 60u;
+    memset(table, 0xa5, sizeof(table));
+    lut.build(thresholds);
+    for (unsigned bits = 0; bits < 65536; ++bits) {
+        const unsigned v = bits / 60u;
+        assert(table[bits] == (bits > 0x7c00u ? 0u : (v > 255u ? 255u : v)));
+    }
     table[1] = 0xff; table[2] = 0x88;
     const uint16_t rgba[] = {1, 0x8000, 2, 1, 2, 1, 0, 1};
     const Tb710fuDpImage fp = {2, 1, 16, sizeof(rgba)};
     const Tb710fuDpImage box = {4, 4, 16, 64};
-    assert(tb710fuDpFitImage(out.data(), box, rgba, fp, table));
+    assert(tb710fuDpFitImage(out.data(), box, rgba, fp, &lut));
     for (unsigned x = 0; x < 4; ++x) {
         assert(out[x] == 0xff000000u && out[x + 12] == 0xff000000u);
         assert(out[x + 4] == out[x + 8]);
@@ -1944,7 +1955,7 @@ static void testFittedDesktop() {
     for (const unsigned n : {256u, 512u, 384u, 385u, 193u}) {
         std::vector<uint32_t> pixels((n + 1u) * n, 0xbad0c0deu);
         Tb710fuDpImage to{n, n, (n + 1u) * 4u, (pixels.size() - 1u) * 4u};
-        assert(tb710fuDpFitImage(pixels.data(), to, data.data() + 1u, raw, table));
+        assert(tb710fuDpFitImage(pixels.data(), to, data.data() + 1u, raw, &lut));
         for (unsigned y = 0; y < n; ++y) {
             const auto sy = (2u * y + 1u) * side / (2u * n);
             for (unsigned x = 0; x < n; ++x) {
@@ -1960,7 +1971,7 @@ static void testFittedDesktop() {
     const Tb710fuDpImage wide{255u, 3u, pitch, 2u * pitch + 255u * 8u};
     const Tb710fuDpImage framed{340u, 7u, 341u * 4u, (341u * 7u - 1u) * 4u};
     std::vector<uint32_t> fit(341u * 7u, 0xbad0c0deu);
-    assert(tb710fuDpFitImage(fit.data(), framed, data.data() + 1u, wide, table));
+    assert(tb710fuDpFitImage(fit.data(), framed, data.data() + 1u, wide, &lut));
     for (unsigned y = 0; y < 7; ++y) {
         for (unsigned x = 0; x < 340; ++x) {
             uint32_t expected = 0xff000000u;
@@ -1987,7 +1998,7 @@ static void testFittedDesktop() {
             const Tb710fuDpImage dest{dw, dh, (dw + 1) * 4, (dw + 1) * dh * 4ull};
             std::vector<uint32_t> check((dw + 1) * dh, 0xdecafbadu);
             for (unsigned j = 0; j < image.size(); ++j) image[j] = uint8_t(j * 109 + (j >> 7));
-            assert(tb710fuDpFitImage(check.data(), dest, image.data() + 1, from, bpp == 8 ? table : nullptr));
+            assert(tb710fuDpFitImage(check.data(), dest, image.data() + 1, from, bpp == 8 ? &lut : nullptr));
             for (unsigned y = 0; y < dh; ++y) {
                 for (unsigned x = 0; x < dw; ++x) {
                     uint32_t expected = 0xff000000u;
@@ -2010,10 +2021,10 @@ static void testFittedDesktop() {
     }
     auto shortFrame = fp;
     --shortFrame.length;
-    assert(!tb710fuDpFitImage(out.data(), box, rgba, shortFrame, table));
-    assert(!tb710fuDpFitImage(out.data(), {4, 4, 12, 64}, rgba, fp, table));
-    assert(!tb710fuDpFitImage(out.data(), {4, 4, 16, 63}, rgba, fp, table));
-    assert(!tb710fuDpFitImage(out.data(), box, nullptr, fp, table));
+    assert(!tb710fuDpFitImage(out.data(), box, rgba, shortFrame, &lut));
+    assert(!tb710fuDpFitImage(out.data(), {4, 4, 12, 64}, rgba, fp, &lut));
+    assert(!tb710fuDpFitImage(out.data(), {4, 4, 16, 63}, rgba, fp, &lut));
+    assert(!tb710fuDpFitImage(out.data(), box, nullptr, fp, &lut));
     printf("[PASS] testFittedDesktop (1080p -> 4K, odd ratios, FP16, margins, padding and bounds)\n");
 }
 

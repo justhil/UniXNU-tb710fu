@@ -164,8 +164,25 @@ struct Tb710fuDpImage {
     }
 };
 
+// Lazily allocated off-stack. Index the complete FP16 word so signed inputs
+// do not introduce three unpredictable branches for each sampled pixel.
+struct Tb710fuDpHalfTable {
+    uint8_t code[1u << 16];
+
+    void build(const uint16_t (&thresholds)[255]) {
+        unsigned value = 0;
+        for (unsigned bits = 0; bits < 0x7c00u; ++bits) {
+            while (value < 255u && bits >= thresholds[value]) ++value;
+            code[bits] = static_cast<uint8_t>(value);
+        }
+        code[0x7c00u] = 255u;  // +infinity
+        // Positive NaNs and all values with the sign bit set map to zero.
+        __builtin_memset(code + 0x7c01u, 0, sizeof(code) - 0x7c01u);
+    }
+};
+
 static inline bool tb710fuDpFitImage(void *dst, Tb710fuDpImage out, const void *src,
-                                     Tb710fuDpImage in, const uint8_t *halfTable) {
+                                     Tb710fuDpImage in, const Tb710fuDpHalfTable *halfTable) {
     const uint32_t bpp = halfTable ? 8u : 4u;
     if (!src || !dst || !out.fits(4u) || !in.fits(bpp) ||
         (reinterpret_cast<uintptr_t>(dst) & 3u) || (out.stride & 3u)) return false;
@@ -190,10 +207,9 @@ static inline bool tb710fuDpFitImage(void *dst, Tb710fuDpImage out, const void *
         }
         uint16_t rgba[4];
         __builtin_memcpy(rgba, p, sizeof(rgba));
-        auto channel = [halfTable](uint16_t v) -> uint32_t {
-            return (v & 0x8000u) ? 0u : halfTable[v];
-        };
-        return 0xff000000u | (channel(rgba[0]) << 16) | (channel(rgba[1]) << 8) | channel(rgba[2]);
+        const auto &code = halfTable->code;
+        return 0xff000000u | (uint32_t(code[rgba[0]]) << 16) |
+               (uint32_t(code[rgba[1]]) << 8) | code[rgba[2]];
     };
     uint32_t lastY = ~0u;
     for (uint32_t y = 0; y < out.height; ++y) {

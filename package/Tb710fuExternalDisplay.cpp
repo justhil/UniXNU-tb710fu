@@ -219,21 +219,17 @@ static OSData *buildSyntheticEdid(const Tb710fuDpTiming &m, const char mfg[4],
     return OSData::withBytes(e, sizeof(e));
 }
 
-static uint8_t *extHalfTable() {
-    static uint8_t *table = nullptr;
-    if (table) return table;
-    auto *made = static_cast<uint8_t *>(IOMalloc(32768));
+static const Tb710fuDpHalfTable *extHalfTable() {
+    static Tb710fuDpHalfTable *table = nullptr;
+    auto *current = __atomic_load_n(&table, __ATOMIC_ACQUIRE);
+    if (current) return current;
+    auto *made = static_cast<Tb710fuDpHalfTable *>(IOMalloc(sizeof(Tb710fuDpHalfTable)));
     if (!made) return nullptr;
-    const uint16_t *thresholds = native_half::kLinear;
-    unsigned code = 0u;
-    for (unsigned bits = 0u; bits < 32768u; ++bits) {
-        while (code < 255u && bits >= thresholds[code]) ++code;
-        made[bits] = (bits >= 0x7c00u) ? ((bits == 0x7c00u) ? 255u : 0u) : static_cast<uint8_t>(code);
-    }
-    if (!__sync_bool_compare_and_swap(&table, static_cast<uint8_t *>(nullptr), made)) {
-        IOFree(made, 32768);
-    }
-    return table;
+    made->build(native_half::kLinear);
+    if (__atomic_compare_exchange_n(&table, &current, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return made;
+    IOFree(made, sizeof(*made));
+    return current;
 }
 
 struct ExtScratch {
@@ -1052,7 +1048,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
             return submitFrameLocked(slotIdx, slot.iova, sStride, sw, sh, false, 18u);
         }
 
-        const uint8_t *table = half ? extHalfTable() : nullptr;
+        const auto *table = half ? extHalfTable() : nullptr;
         if ((half && !table) || !ensureScratchLocked(target, outputBytes)) return false;
         IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapDefaultCache);
         if (!view) return false;
