@@ -155,10 +155,11 @@ struct Tb710fuDpValidatedSwaps {
 struct Tb710fuDpImage {
     uint32_t width, height, stride;
     uint64_t length;
+    static constexpr uint32_t maxWidth = 3840u;
 
     bool fits(uint32_t bpp) const {
         const uint64_t row = uint64_t(width) * bpp;
-        return width && height && width <= 3840u && height <= 2160u &&
+        return width && height && width <= maxWidth && height <= 2160u &&
                stride >= row && stride <= 0xffffu && uint64_t(height - 1u) * stride + row <= length;
     }
 };
@@ -173,11 +174,12 @@ static inline bool tb710fuDpFitImage(void *dst, Tb710fuDpImage out, const void *
     else w = in.width * h / in.height;
     if (!w || !h) return false;
     const uint32_t left = (out.width - w) / 2u, top = (out.height - h) / 2u;
-    // Exact centre mapping floor((2*x+1)*src/(2*dst)), without a per-pixel
-    // divide. A truncated fixed-point step selects the previous column at ties.
-    const uint32_t denom = 2u * w;
-    const uint32_t first = in.width / denom, advance = in.width / w;
-    const uint32_t residual = 2u * (in.width % w);
+    // Round the half-step UP, preserving exact floor((2*x+1)*src/(2*w)).
+    // Its accumulated error is < 2*w/2^26, less than the minimum distance
+    // 1/(2*w) to the next column. Ties stay on the right, including at 4K.
+    constexpr uint64_t unit = 1ull << 26;
+    static_assert(4ull * Tb710fuDpImage::maxWidth * Tb710fuDpImage::maxWidth < unit);
+    const uint64_t step = (in.width * unit + 2u * w - 1u) / (2u * w);
     // RGhA is interleaved, potentially unaligned. Reading one whole pixel
     // is safe after fits(8), including the last pixel of a short final row.
     auto readPixel = [halfTable](const uint8_t *p) -> uint32_t {
@@ -240,13 +242,12 @@ static inline bool tb710fuDpFitImage(void *dst, Tb710fuDpImage out, const void *
             }
             continue;
         }
-        uint32_t sx = first, rem = in.width % denom;
-        for (uint32_t x = 0; x < w; ++x) {
-            row[left + x] = readPixel(line + sx * bpp);
-            sx += advance;
-            rem += residual;
-            if (rem >= denom) { rem -= denom; ++sx; }
-        }
+        uint64_t pos = step;
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
+        for (uint32_t x = 0; x < w; ++x, pos += 2u * step)
+            row[left + x] = readPixel(line + (pos / unit) * bpp);
     }
     return true;
 }

@@ -1972,6 +1972,42 @@ static void testFittedDesktop() {
         }
         assert(fit[y * 341u + 340u] == 0xbad0c0deu);
     }
+    // Check reductions, centre ties and odd tails with a padded unaligned input.
+    // Keep the reference division independent of the production stepping code.
+    const unsigned sizes[][2] = {{3840, 2560}, {3840, 1920},
+                                  {2560, 1920}, {3839, 3840}, {3840, 3839}, {3200, 1728},
+                                  {2047, 1371}, {1365, 911}, {2048, 409}, {37, 11}, {13, 1}};
+    for (const auto &dims : sizes) {
+        const unsigned sw = dims[0], dw = dims[1], sh = 13;
+        const unsigned dh = (dw * sh + sw - 1) / sw, rows = dw * sh / sw;
+        for (const unsigned bpp : {4u, 8u}) {
+            const unsigned srcPitch = sw * bpp + 1u;
+            std::vector<uint8_t> image(srcPitch * sh, 0x35);
+            const Tb710fuDpImage from{sw, sh, srcPitch, image.size() - 1};
+            const Tb710fuDpImage dest{dw, dh, (dw + 1) * 4, (dw + 1) * dh * 4ull};
+            std::vector<uint32_t> check((dw + 1) * dh, 0xdecafbadu);
+            for (unsigned j = 0; j < image.size(); ++j) image[j] = uint8_t(j * 109 + (j >> 7));
+            assert(tb710fuDpFitImage(check.data(), dest, image.data() + 1, from, bpp == 8 ? table : nullptr));
+            for (unsigned y = 0; y < dh; ++y) {
+                for (unsigned x = 0; x < dw; ++x) {
+                    uint32_t expected = 0xff000000u;
+                    if (y < rows) {
+                        const auto *srcPixel = image.data() + 1 + srcPitch * ((2 * y + 1) * sh / (2 * rows))
+                                             + bpp * ((2 * x + 1) * sw / (2 * dw));
+                        if (bpp == 4) memcpy(&expected, srcPixel, 4);
+                        else {
+                            uint16_t rgb[3];
+                            memcpy(rgb, srcPixel, sizeof(rgb));
+                            for (unsigned c = 0; c < 3; ++c)
+                                if (rgb[c] < 0x8000u) expected |= uint32_t(table[rgb[c]]) << (16 - 8 * c);
+                        }
+                    }
+                    assert(check[y * (dw + 1) + x] == expected);
+                }
+                assert(check[y * (dw + 1) + dw] == 0xdecafbadu);
+            }
+        }
+    }
     auto shortFrame = fp;
     --shortFrame.length;
     assert(!tb710fuDpFitImage(out.data(), box, rgba, shortFrame, table));
