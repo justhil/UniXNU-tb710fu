@@ -233,6 +233,9 @@ static inline bool tb710fuDpFitImage(void *dst, Tb710fuDpImage out, const void *
         }
         if (w == 2u * in.width) {
             // 1080p on a 4K timing: convert once, duplicate the packed pixel.
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
             for (uint32_t x = 0; x < in.width; ++x) {
                 const auto pixel = readPixel(line + bpp * x);
                 row[left + 2u * x] = row[left + 2u * x + 1u] = pixel;
