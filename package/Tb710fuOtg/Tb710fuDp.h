@@ -144,6 +144,7 @@ struct State {
     int stage; /* 0=idle, 1=aux, 2=dpcd, 3=edid, 4=trained, 5=streaming/bist, <0=error */
     int lastErr;
     uint8_t dpcd[16];
+    uint32_t dpcdNotifyCount;
     uint8_t edidRaw[512];
     uint32_t edidLen;
     char mfg[4];
@@ -1176,7 +1177,9 @@ static bool probeAuxWithPolarityLocked(bool reverse, bool dpOnly4Lane) {
     }
     auxResetAndEnable();
     gDp.stage = 1;
-    return auxDpcdRead(0x00000u, gDp.dpcd, 16u) >= 0;
+    if (auxDpcdRead(0x00000u, gDp.dpcd, sizeof(gDp.dpcd)) != int(sizeof(gDp.dpcd))) return false;
+    gDp.dpcdNotifyCount = gDp.altNotifyCount;
+    return true;
 }
 
 static bool finishDisconnectHardwareLocked() {
@@ -1652,18 +1655,57 @@ static void readStreamPeriodsLocked(uint32_t &line, uint32_t &frame) {
     }
 }
 
+// The diag sysctl shares gDp.lock with flips and plug handling. It must not
+// run a training retry loop per register if the adapter stops responding.
+// Fail fast on timeout, allow one DEFER, and mark unread groups explicitly.
+struct DiagDpcd {
+    uint8_t caps[10], lcfg[9], post[8], pwr;
+    unsigned valid;
+    int rc;
+
+    void read(unsigned bit, uint32_t addr, uint8_t *out, uint32_t size) {
+        if (rc) return;
+        int n = auxTransferOnce(true, true, addr, out, size, false, false);
+        if (n == -11) {
+            IODelay(1000);
+            n = auxTransferOnce(true, true, addr, out, size, false, false);
+        }
+        if (n == static_cast<int>(size)) valid |= bit;
+        else rc = n < 0 ? n : -5;
+    }
+
+    void sampleLocked() {
+        if (!pluggedLocked() || gDp.workPending || gDp.retrainReq) {
+            rc = -11;
+            return;
+        }
+        // Read live status first. Never cache link, sink status or D0/D3.
+        read(1u, 0x200u, post, sizeof(post));
+        read(2u, 0x100u, lcfg, sizeof(lcfg));
+        read(4u, 0x600u, &pwr, 1u);
+        if (rc) return;
+        // Capabilities 0x005..0x00e are part of the training snapshot.
+        // An HPD IRQ can keep the link up but change the downstream port.
+        if (gDp.stage >= 4 && gDp.dpcd[0] && gDp.dpcdNotifyCount == gDp.altNotifyCount) {
+            memcpy(caps, gDp.dpcd + 5, sizeof(caps));
+            valid |= 8u;
+        } else {
+            read(8u, 5u, caps, sizeof(caps));
+        }
+    }
+};
+
 static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     char buf[1536];
-    uint8_t ds[4] = {}, rdInt = 0u, lcfg[9] = {}, post[8] = {}, pwr = 0u;
+    DiagDpcd diag{};
     uint32_t c[12] = {};
     IOLockLock(gDp.lock);
     DpPhy::readClockDbg(c);
     if (gDp.mapped && DpPhy::gPhy.auxReady && DpPhy::gPhy.linkClkOn) {
-        (void)auxDpcdRead(0x00005u, ds, 4u);
-        (void)auxDpcdRead(0x0000eu, &rdInt, 1u);
-        (void)auxDpcdRead(0x00100u, lcfg, 9u);
-        (void)auxDpcdRead(0x00200u, post, 8u);
-        (void)auxDpcdRead(0x00600u, &pwr, 1u);
+        diag.sampleLocked();
+        const auto *ds = diag.caps;
+        const auto *lcfg = diag.lcfg;
+        const auto *post = diag.post;
         const uint32_t p0Bist = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegBistEnable) : 0u;
         const uint32_t p0Te   = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegTimingEngineEn) : 0u;
         const uint32_t p0Ic   = DpPhy::gPhy.pixelClkOn ? rd(kP0 + kRegIntfConfig) : 0u;
@@ -1687,12 +1729,12 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
                  "misr=(frame=%u valid=%x lm4=%08x intf0=%08x) "
                  "pattern=(want=%u applied=%u addr=%08x color=%08x qos=%x safe=%x creq=%08x%08x) "
                  "split=(merge=%x route5=%x addr5=%08x x5=%u size=%x/%x lm5=%08x "
-                 "fault=%x repairs=%u rollbacks=%u cause=%d)",
+                 "fault=%x repairs=%u rollbacks=%u cause=%d) auxdiag=(valid=%x rc=%d)",
                  gDp.forceMode,
                  gDp.activeMode.h_active, gDp.activeMode.h_blank, gDp.activeMode.h_front_porch, gDp.activeMode.h_sync_width,
                  gDp.activeMode.v_active, gDp.activeMode.v_blank, gDp.activeMode.v_front_porch, gDp.activeMode.v_sync_width,
                  gDp.activeMode.h_sync_neg, gDp.activeMode.v_sync_neg,
-                 ds[0], ds[1], ds[2], ds[3], rdInt, pwr,
+                 ds[0], ds[1], ds[2], ds[3], ds[9], diag.pwr,
                  lcfg[0], lcfg[1], lcfg[2], lcfg[7], lcfg[8],
                  post[0], post[1], post[2], post[3], post[4], post[5], post[6], post[7],
                  rd(kLink + kRegMainlinkCtrl), rd(kLink + kRegStateCtrl), rd(kLink + kRegConfigCtrl),
@@ -1711,7 +1753,7 @@ static int dpDiagSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
                  px.requested, px.applied, px.addr, px.color, px.qos, px.safe, px.creqHi, px.creqLo,
                  px.merge, px.rightRoute, px.rightAddr, px.rightX, px.leftSize, px.rightSize, px.rightLm,
                  DpScanout::gScanout.lastRouteFault, DpScanout::gScanout.repairs,
-                 gDp.rollbacks, gDp.rollbackReason);
+                 gDp.rollbacks, gDp.rollbackReason, diag.valid, diag.rc);
     } else {
         snprintf(buf, sizeof(buf),
                  "idle stage=%d mapped=%d aux=%d lclk=%d pclk=%d "

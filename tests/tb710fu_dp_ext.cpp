@@ -63,7 +63,13 @@ enum {
 };
 
 static void sysctl_register_oid(struct sysctl_oid *) {}
-static int sysctl_handle_string(struct sysctl_oid *, void *, size_t, struct sysctl_req *) { return 0; }
+static std::string lastSysctl;
+static int sysctl_handle_string(struct sysctl_oid *, void *value, size_t size, struct sysctl_req *) {
+    const auto *p = static_cast<const char *>(value);
+    assert(std::memchr(p, 0, size));
+    lastSysctl.assign(p);
+    return 0;
+}
 static int sysctl_handle_int(struct sysctl_oid *, void *value, int, struct sysctl_req *req) {
     if (req->onCopy) req->onCopy();
     if (req->newptr) std::memcpy(value, req->newptr, sizeof(int));
@@ -112,6 +118,8 @@ struct Stimulus {
     unsigned holdMask, latchedMerge, latchedRight, dropEventPulse;
     unsigned failedLinks, eqSource, eqSink;
     bool rejectPatternOff;
+    bool diag;
+    unsigned diagReads, post, fault;
 } bus;
 static void onWrite() {
     if (!bus.enabled) return;
@@ -158,6 +166,13 @@ static void onWrite() {
                 !(bus.failFirstPattern && bus.clockedPulses == 1))
                 mmio32(dp + 0x1040) = state << 3;
         }
+    }
+    if (bus.diag && ctrl == 0x200 && ctrl != bus.lastCtrl) {
+        ++bus.diagReads;
+        // The four live register groups have distinct native AUX lengths.
+        bus.fifo = data == 0x900 ? 0x22u : data == 0x800 ? 0x14u :
+                   data == 0x700 ? (bus.post ? bus.post : 7u) : 1u;
+        mmio32(dp + 0x20) = bus.fault ? bus.fault : 8u;
     }
     bus.lastState = state;
     bus.lastCtrl = ctrl;
@@ -2160,7 +2175,52 @@ static void testEarlyLatch() {
     printf("[PASS] testEarlyLatch (same frame, pinned pair, stopped counter, right replay)\n");
 }
 
+static void testDiagnosticAux() {
+    using namespace Wire;
+    initStreamTest();
+    auto &d = DpCtrl::gDp;
+    auto query = []() {
+        sysctl_req req{};
+        const unsigned count = bus.diagReads;
+        assert(!DpCtrl::dpDiagSysctl(nullptr, nullptr, 0, &req));
+        assert(!DpCtrlLockHeldForTest());
+        return bus.diagReads - count;
+    };
+    bus.diag = true;
+    d.dpcd[0] = 0x14; d.dpcd[5] = 0x15; d.dpcd[14] = 0x03;
+    assert(query() == 3u); // downstream capability and training interval already in DPCD
+    assert(lastSysctl.find("ds=15.00.00.00 ri=03 pwr=01") != std::string::npos);
+    assert(lastSysctl.find("post=07.07.07.") != std::string::npos);
+    assert(lastSysctl.find("auxdiag=(valid=f rc=0)") != std::string::npos);
+    // Never reuse sink status or power, even on back-to-back sysctl queries.
+    bus.post = 0x36;
+    assert(query() == 3u && lastSysctl.find("post=36.36.36.") != std::string::npos);
+    ++d.altNotifyCount; // HPD IRQ without retraining: old capability epoch
+    assert(query() == 4u && lastSysctl.find("ds=22.22.22.22 ri=22") != std::string::npos);
+    d.retrainReq = true;
+    assert(query() == 0u);
+    d.retrainReq = false;
+    d.hpdState = 0;
+    assert(query() == 0u);
+    d.hpdState = 1;
+    bus.fault = 1u << 9;
+    assert(query() == 1u && lastSysctl.find("auxdiag=(valid=0 rc=-60)") != std::string::npos);
+    bus.fault = 1u << 12;
+    assert(query() == 2u && lastSysctl.find("auxdiag=(valid=0 rc=-11)") != std::string::npos);
+    // Do not change the retry contract of functional link training.
+    uint8_t st[6] = {};
+    unsigned n = bus.diagReads;
+    assert(DpCtrl::auxDpcdRead(0x202, st, sizeof(st)) == -11 && bus.diagReads == n + 7);
+    bus.fault = 0;
+    assert(query() == 4u && lastSysctl.find("auxdiag=(valid=f rc=0)") != std::string::npos);
+    DpPhy::gPhy.linkClkOn = false;
+    assert(!query() && lastSysctl.find("idle stage=") == 0);
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testDiagnosticAux (3 live reads, epoch guard, first failure, independent training retries)\n");
+}
+
 int main() {
+    testDiagnosticAux();
     testEarlyLatch();
     testFittedDesktop();
     testRouteTransitions();
